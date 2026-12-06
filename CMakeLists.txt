@@ -420,6 +420,11 @@ if (VIAMD_ENABLE_QM)
     endif()
 endif()
 
+# Literature reference points of the CompChem Space
+create_copy_resource_dir_target(viamd_copy_data "${CMAKE_CURRENT_SOURCE_DIR}/data" "${VIAMD_BIN_DIR}/data")
+add_dependencies(viamd viamd_copy_data)
+install(DIRECTORY data/ DESTINATION bin/data)
+
 if (VIAMD_ENABLE_DEFAULT_DATASET)
     if (APPLE AND VIAMD_CREATE_MACOSX_BUNDLE)
         # Bundle build: embed dataset files inside Contents/MacOS/datasets/ so that
