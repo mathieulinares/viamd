@@ -157,13 +157,24 @@ static std::string software_group(const std::string& s) {
     return g;
 }
 
-// Your own runs are white, as their points; other codes in turn, the most points first
-static const ImVec4 VLX_COLOR(0.92f, 0.92f, 0.95f, 1.0f);
+// VeloxChem's green (of its logo), as your own runs; the other codes in turn, in their order (see init_software_names),
+// none of them green. A code on GPUs is its colour, darker.
+static const ImVec4 VLX_COLOR(0.0f, 0.635f, 0.529f, 1.0f);   // #00A287
 static const ImVec4 software_palette[] = {
-    ImVec4(0.95f, 0.40f, 0.35f, 1.0f), ImVec4(0.35f, 0.65f, 1.00f, 1.0f), ImVec4(0.30f, 0.85f, 0.55f, 1.0f),
-    ImVec4(0.95f, 0.80f, 0.30f, 1.0f), ImVec4(0.80f, 0.45f, 0.95f, 1.0f), ImVec4(0.40f, 0.90f, 0.90f, 1.0f),
-    ImVec4(1.00f, 0.60f, 0.20f, 1.0f), ImVec4(0.95f, 0.55f, 0.75f, 1.0f), ImVec4(0.65f, 0.85f, 0.35f, 1.0f),
+    ImVec4(0.95f, 0.40f, 0.35f, 1.0f), ImVec4(0.35f, 0.60f, 1.00f, 1.0f), ImVec4(0.95f, 0.80f, 0.30f, 1.0f),
+    ImVec4(0.75f, 0.45f, 0.95f, 1.0f), ImVec4(1.00f, 0.58f, 0.20f, 1.0f), ImVec4(0.95f, 0.55f, 0.75f, 1.0f),
+    ImVec4(0.70f, 0.50f, 0.35f, 1.0f), ImVec4(0.60f, 0.68f, 0.85f, 1.0f), ImVec4(0.85f, 0.30f, 0.60f, 1.0f),
+    ImVec4(0.55f, 0.80f, 1.00f, 1.0f),
 };
+constexpr float GPU_SHADE = 0.7f;
+static ImVec4 gpu_shade(ImVec4 c) { return ImVec4(c.x * GPU_SHADE, c.y * GPU_SHADE, c.z * GPU_SHADE, c.w); }
+
+// The order of the families in the list of codes
+static const char* const family_order[] = { "QM", "QM/MM", "ML", "MM" };
+static int family_rank(const std::string& f) {
+    for (int i = 0; i < (int)MD_COUNTOF(family_order); ++i) if (f == family_order[i]) return i;
+    return (int)MD_COUNTOF(family_order);
+}
 
 static const struct { const char* name; ImVec4 color; } family_colors[] = {
     { "QM",    ImVec4(0.95f, 0.55f, 0.20f, 1.0f) },
@@ -375,7 +386,9 @@ struct CompChemSpace : viamd::EventHandler {
     uint32_t next_layer_id = 1;
     uint32_t selected_layer = 0;
     bool show_sidebar = true;
-    std::vector<std::string> software_names;    // All the codes, the most points first
+    std::vector<std::string> software_names;    // In order (see init_software_names), with their family and colour
+    std::vector<std::string> software_family;
+    std::vector<ImVec4> software_color;    // All the codes, the most points first
     bool shading = true;
     bool shadows = true;
     bool perspective = false;
@@ -496,17 +509,49 @@ struct CompChemSpace : viamd::EventHandler {
         hovered = -1;
     }
 
+    // The codes: VLX first, then by family (the most common of their points), the most points first; each its colour
     void init_software_names() {
-        std::vector<std::pair<int, std::string>> n;
+        struct Code { std::string name; int count = 0; std::vector<std::pair<std::string, int>> fams; std::string fam; };
+        std::vector<Code> n;
         for (const Point& p : points) {
             if (p.software_name.empty()) continue;
-            auto it = std::find_if(n.begin(), n.end(), [&](const auto& e) { return e.second == p.software_name; });
-            if (it == n.end()) n.push_back({ 1, p.software_name });
-            else it->first += 1;
+            auto it = std::find_if(n.begin(), n.end(), [&](const Code& c) { return c.name == p.software_name; });
+            if (it == n.end()) { n.push_back({ p.software_name }); it = n.end() - 1; }
+            it->count += 1;
+            auto f = std::find_if(it->fams.begin(), it->fams.end(), [&](const auto& e) { return e.first == p.family_name; });
+            if (f == it->fams.end()) it->fams.push_back({ p.family_name, 1 });
+            else f->second += 1;
         }
-        std::stable_sort(n.begin(), n.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (Code& c : n) {
+            int best = 0;
+            for (auto& f : c.fams) if (f.second > best) { best = f.second; c.fam = f.first; }
+        }
+        std::stable_sort(n.begin(), n.end(), [](const Code& a, const Code& b) {
+            if ((a.name == "VLX") != (b.name == "VLX")) return a.name == "VLX";
+            const int fa = family_rank(a.fam), fb = family_rank(b.fam);
+            if (fa != fb) return fa < fb;
+            return a.count > b.count;
+        });
         software_names.clear();
-        for (auto& e : n) software_names.push_back(e.second);
+        software_family.clear();
+        software_color.clear();
+        int pal = 0;
+        for (const Code& c : n) {
+            software_names.push_back(c.name);
+            software_family.push_back(c.fam);
+            software_color.push_back(c.name == "VLX" ? VLX_COLOR : software_palette[pal++ % (int)MD_COUNTOF(software_palette)]);
+        }
+    }
+
+    // A software zone's key: the code, and whether on GPUs
+    static std::string code_of(const std::string& key, bool* gpu) {
+        *gpu = key.size() > 4 && key.compare(key.size() - 4, 4, "-GPU") == 0;
+        return *gpu ? key.substr(0, key.size() - 4) : key;
+    }
+
+    int software_index(const std::string& code) const {
+        for (int i = 0; i < (int)software_names.size(); ++i) if (software_names[i] == code) return i;
+        return -1;
     }
 
     Layer& add_layer(const char* name, int style, int source, int split_by, ImVec4 color) {
@@ -563,7 +608,12 @@ struct CompChemSpace : viamd::EventHandler {
         if (l.split_by == Split_Family) {
             for (const auto& f : family_colors) if (key == f.name) return f.color;
         }
-        if (l.split_by == Split_Software && (key == "VLX" || key == "VLX-GPU")) return VLX_COLOR;
+        if (l.split_by == Split_Software) {
+            bool gpu;
+            const int i = software_index(code_of(key, &gpu));
+            const ImVec4 c = i >= 0 ? software_color[i] : ImVec4(0.6f, 0.6f, 0.6f, 1.0f);
+            return gpu ? gpu_shade(c) : c;
+        }
         return software_palette[k % np];
     }
 
@@ -585,8 +635,9 @@ struct CompChemSpace : viamd::EventHandler {
             if (l.split_by == Split_Family) {
                 for (int i = 0; i < (int)MD_COUNTOF(family_colors); ++i) if (k == family_colors[i].name) return i;
             } else if (l.split_by == Split_Software) {
-                const std::string b = k.size() > 4 && k.compare(k.size() - 4, 4, "-GPU") == 0 ? k.substr(0, k.size() - 4) : k;
-                for (int i = 0; i < (int)software_names.size(); ++i) if (b == software_names[i]) return 2 * i + (b != k);
+                bool gpu;
+                const int i = software_index(code_of(k, &gpu));
+                if (i >= 0) return 2 * i + gpu;
             } else if (l.split_by == Split_Hardware) {
                 for (int i = 0; i < Hw_Count; ++i) if (k == hw_lbl[i]) return i;
             }
@@ -597,8 +648,7 @@ struct CompChemSpace : viamd::EventHandler {
         for (const std::string& k : keys) {
             Zone z;
             z.name = k;
-            const bool coded = l.split_by == Split_Software && (k == "VLX" || k == "VLX-GPU");
-            z.color = zone_color(l, k, coded || l.split_by == Split_Family ? 0 : pal++);
+            z.color = zone_color(l, k, l.split_by == Split_Hardware ? pal++ : 0);
             // The codes you would compare against shown at first
             z.show = l.split_by != Split_Software || k == "VLX" || k == "VLX-GPU" || k == "ORCA" || k == "GPU4PySCF";
             for (const Zone& o : old) {
@@ -1564,7 +1614,9 @@ struct CompChemSpace : viamd::EventHandler {
                 ImGui::Checkbox("others in grey", &l.others_grey);
                 ImGui::SetItemTooltip("The points of the zones not checked, in grey as context; else not drawn by this layer");
             }
-            for (int i = 0; i < (int)l.zones.size(); ++i) {
+            if (l.split_by == Split_Software) {
+                draw_software_table(l);
+            } else for (int i = 0; i < (int)l.zones.size(); ++i) {
                 Zone& z = l.zones[i];
                 ImGui::PushID(i);
                 prop::row("");
@@ -1580,6 +1632,80 @@ struct CompChemSpace : viamd::EventHandler {
             prop::section_end();
         }
         prop::end();
+    }
+
+    // A layer split by software: a code per row, its zones on CPUs and on GPUs in two columns, by family. A column's
+    // header shows or hides all of it, a code's name its row.
+    void draw_software_table(Layer& l) {
+        struct Row { std::string code, family; int zone[2] = { -1, -1 }; };
+        std::vector<Row> rows;
+        for (int i = 0; i < (int)l.zones.size(); ++i) {
+            bool gpu;
+            const std::string code = code_of(l.zones[i].name, &gpu);
+            auto it = std::find_if(rows.begin(), rows.end(), [&](const Row& r) { return r.code == code; });
+            if (it == rows.end()) {
+                const int si = software_index(code);
+                rows.push_back({ code, si >= 0 ? software_family[si] : "" });
+                it = rows.end() - 1;
+            }
+            it->zone[gpu] = i;
+        }
+        auto set_all = [&](auto pick, auto in) {
+            bool any = false;
+            for (const Row& r : rows) for (int c = 0; c < 2; ++c) if (r.zone[c] >= 0 && in(r, c)) any |= l.zones[r.zone[c]].show;
+            for (const Row& r : rows) for (int c = 0; c < 2; ++c) if (r.zone[c] >= 0 && in(r, c)) pick(l.zones[r.zone[c]], !any);
+        };
+        auto set = [](Zone& z, bool v) { z.show = v; };
+
+        const ImGuiTableFlags flags = ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH;
+        if (!ImGui::BeginTable("##software", 3, flags)) return;
+        ImGui::TableSetupColumn("Code", ImGuiTableColumnFlags_WidthStretch);
+        ImGui::TableSetupColumn("CPU", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableSetupColumn("GPU", ImGuiTableColumnFlags_WidthFixed);
+        ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
+        ImGui::TableNextColumn();
+        ImGui::TextDisabled("Code");
+        for (int c = 0; c < 2; ++c) {
+            ImGui::TableNextColumn();
+            if (ImGui::SmallButton(c ? "GPU" : "CPU")) set_all(set, [c](const Row&, int cc) { return cc == c; });
+            ImGui::SetItemTooltip(c ? "Show or hide all on GPUs" : "Show or hide all on CPUs only");
+        }
+        std::string family = "\x01";
+        for (int ri = 0; ri < (int)rows.size(); ++ri) {
+            const Row& r = rows[ri];
+            ImGui::PushID(ri);
+            if (r.family != family && r.code != "VLX") {
+                family = r.family;
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::TextDisabled("%s", family.empty() ? "Other" : family.c_str());
+            } else if (r.code == "VLX") {
+                family = "\x01";
+            }
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn();
+            if (ImGui::Selectable(r.code.c_str(), false, ImGuiSelectableFlags_None)) {
+                set_all(set, [&r](const Row& o, int) { return &o == &r; });
+            }
+            ImGui::SetItemTooltip("Show or hide %s", r.code.c_str());
+            for (int c = 0; c < 2; ++c) {
+                ImGui::TableNextColumn();
+                if (r.zone[c] < 0) {
+                    ImGui::TextDisabled("  -");
+                    continue;
+                }
+                Zone& z = l.zones[r.zone[c]];
+                ImGui::PushID(c);
+                ImGui::ColorEdit3("##col", &z.color.x, ImGuiColorEditFlags_NoInputs);
+                ImGui::SameLine(0, 2);
+                ImGui::Checkbox("##show", &z.show);
+                if (can_be_volume(l, z)) ImGui::SetItemTooltip("%s, %d points", z.name.c_str(), z.num_points);
+                else ImGui::SetItemTooltip("%s, %d points: points only (a volume needs %d)", z.name.c_str(), z.num_points, MIN_ZONE_POINTS);
+                ImGui::PopID();
+            }
+            ImGui::PopID();
+        }
+        ImGui::EndTable();
     }
 
     void draw_sidebar() {
