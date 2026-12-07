@@ -1,14 +1,18 @@
 // CompChem Space: a map of where computational chemistry calculations live, on three axes
 //   X: Atom-steps         (atoms x configurations computed: a single point is atoms x 1, MD atoms x System Time / time step)
 //      or System Time     (the time span of the system that is computed; a static calculation sits at the low end)
+//      or System Size     (atoms)
 //   Y: Execution Time     (wall-clock time of the calculation)
 //   Z: Energy Consumption (of the resources used)
 // all on log10 scales. The map is drawn in log10 coordinates, the axes labelled in units.
 //
-// The QM, ML and MM regions are fixed, defined from accumulated data and not by the user: each is the contour of the
-// literature reference points of its family (data/compchemspace/references.json), an isosurface of a sum of
-// Gaussians centred on them, joined along their minimum spanning tree so that each region is in one piece. The reference points and own runs (data/compchemspace/runs.json) are drawn as spheres,
-// with a card on hover.
+// The points are the literature reference cases (data/compchemspace/references.json) and own runs
+// (data/compchemspace/runs.json), drawn as spheres with a card on hover. A sphere's radius shows what X does not: the
+// atoms, or the steps when X is the System Size (per layer, Auto), fitted to the points shown, with a legend. What is shown is in layers (a sidebar, as the
+// Shapespace's): each a filter of the points, split into zones by family, software (CPU / GPU apart) or hardware. A
+// zone is the contour of its points, an isosurface of a sum of Gaussians centred on them, joined along their minimum
+// spanning tree so that it is in one piece. The default layers: own runs, software zones (hidden), the QM, ML, MM
+// regions of the literature, the reference points.
 
 #include <core/md_common.h>
 #include <core/md_log.h>
@@ -24,11 +28,17 @@
 
 #include <imgui.h>
 #include <implot3d.h>
+#include <property_grid.h>
+#include <density_map.h>
 #include <implot3d_internal.h>
+#include <plot_input.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cfloat>
+#include <climits>
 #include <cstdint>
+#include <initializer_list>
 #include <vector>
 #include <string>
 #include <cmath>
@@ -39,23 +49,30 @@ namespace {
 enum Axis { Axis_X, Axis_ExecutionTime, Axis_Energy, Axis_Count };
 
 // What the X axis shows
-enum XMode { XMode_AtomSteps, XMode_SystemTime, XMode_Count };
+enum XMode { XMode_AtomSteps, XMode_SystemTime, XMode_SystemSize, XMode_Count };
 
-static const char* x_lbl[XMode_Count] = { "Atom-steps", "System Time" };
+static const char* x_lbl[XMode_Count] = { "Atom-steps", "System Time", "System Size" };
 static const char* axis_lbl[Axis_Count] = { nullptr, "Execution Time", "Energy Consumption" };
 
-// Limits of the map, log10 of atom-steps or seconds, seconds and kWh
-static const float x_min[XMode_Count] = {  0.0f, -16.0f };
-static const float x_max[XMode_Count] = { 18.0f,   0.0f };
-static const float axis_min[Axis_Count] = { 0.0f, 0.0f, -4.0f };    // X: x_min
-static const float axis_max[Axis_Count] = { 0.0f, 8.0f,  6.0f };    // X: x_max
+// Limits of the map, log10 of atom-steps, seconds or atoms, seconds and kWh
+static const float x_min[XMode_Count] = {  0.0f, -16.0f,  0.0f };
+static const float x_max[XMode_Count] = { 18.0f,   0.0f, 10.0f };
+
+// What a sphere's radius shows. Auto: what X does not, the atoms, or the steps when X is the System Size.
+enum RadiusBy { Radius_Auto, Radius_Atoms, Radius_Steps, Radius_Fixed, Radius_Count };
+static const char* radius_lbl[Radius_Count] = { "Auto", "Size (atoms)", "Steps", "Fixed" };
+// The radius in NDC: from the smallest to the largest of the points shown, their areas even on a log scale
+constexpr double RADIUS_MIN = 0.008;
+constexpr double RADIUS_MAX = 0.06;
+static const float axis_min[Axis_Count] = { 0.0f, -1.0f, -7.0f };   // X: x_min
+static const float axis_max[Axis_Count] = { 0.0f,  8.0f,  8.0f };   // X: x_max
 
 static float lim_min(int a, int mode) { return a == Axis_X ? x_min[mode] : axis_min[a]; }
 static float lim_max(int a, int mode) { return a == Axis_X ? x_max[mode] : axis_max[a]; }
 
-// The literature reference points that define the regions (see load_cases)
+// The literature reference points (see load_cases)
 static const char* REFERENCES_FILE = "data/compchemspace/references.json";
-// Own runs, same format: drawn as points, not used for the regions
+// Own runs, same format: drawn as points, and in the regions of their family (all QM) as the literature
 static const char* RUNS_FILE = "data/compchemspace/runs.json";
 
 // The contour of a region, in the map normalized to [0, 1] along each axis: Gaussians of width CONTOUR_SIGMA around
@@ -67,6 +84,15 @@ constexpr int SHADOW_GRID = 64;
 
 constexpr float PERSPECTIVE_FOV = 0.5236f;   // Radians, 30 degrees, as the Shapespace's
 
+// The angles to turn to: the first, the default; then facing a pair of axes (%s: the X axis' name)
+constexpr int VIEW_PRESETS = 4;
+static const char* view_preset_lbl[VIEW_PRESETS] = { "At an angle", "Energy against %s", "Energy against Execution Time",
+                                                     "Execution Time against %s (from above)" };
+static const double view_preset_el[VIEW_PRESETS] = { 20.0, 0.0, 0.0, 90.0 };
+static const double view_preset_az[VIEW_PRESETS] = { -40.0, 0.0, -90.0, 0.0 };
+// Zoomed in no further than this many decades along an axis
+constexpr double VIEW_MIN_SPAN = 0.3;
+
 // A region's contour for one X mode, in map (log10) coordinates
 struct Contour {
     std::vector<double> x, y, z;
@@ -77,27 +103,83 @@ struct Contour {
     int num_refs = 0;
 };
 
-struct Region {
-    const char* name;
-    ImVec4 color;
-    bool show = true;
-    Contour contour[XMode_Count];
+// A zone needs a few points to be a volume; with fewer, only its points are drawn
+constexpr int MIN_ZONE_POINTS = 3;
+
+enum TaskClass { Task_All, Task_Energy, Task_Gradient, Task_Excited, Task_Correlated, Task_Dynamics, Task_Training, Task_Other, Task_Count };
+static const char* task_lbl[Task_Count] = { "All tasks", "SCF / energy", "Gradient / optimization", "Excited states",
+                                            "Correlated wavefunction", "Dynamics / sampling", "ML training / data", "Other" };
+
+enum HwClass { Hw_All, Hw_CPU, Hw_GPU, Hw_Other, Hw_Count };
+static const char* hw_lbl[Hw_Count] = { "All hardware", "CPU", "GPU", "Special / distributed" };
+
+static bool contains_any(const std::string& s, std::initializer_list<const char*> keys) {
+    for (const char* k : keys) {
+        if (s.find(k) != std::string::npos) return true;
+    }
+    return false;
+}
+
+// From the free text of the task; the first class that matches, in this order
+static int classify_task(const std::string& t) {
+    if (contains_any(t, { "Training", "dataset" })) return Task_Training;
+    if (contains_any(t, { "MD", "dynamics", "free energy", "Free energy", "sampling" })) return Task_Dynamics;
+    if (contains_any(t, { "TDDFT", "excited" })) return Task_Excited;
+    if (contains_any(t, { "CC", "CI", "RPA", "MP2" })) return Task_Correlated;
+    if (contains_any(t, { "optimization", "gradient", "forces", "scan" })) return Task_Gradient;
+    if (contains_any(t, { "SCF", "single point", "ground state" })) return Task_Energy;
+    return Task_Other;
+}
+
+// GPU when any is used, with CPUs or not
+static int classify_hardware(const std::string& h) {
+    if (h.empty() || contains_any(h, { "Anton", "volunteer", "Cloud", "unknown" })) return Hw_Other;
+    if (contains_any(h, { "GPU", "A100", "H100", "V100", "B200", "MI250", "V620", "RTX", "GTX", "A6000" })) return Hw_GPU;
+    return Hw_CPU;
+}
+
+// The code, without version or variant: "ORCA 6.1.0" and "ORCA (development)" are both ORCA. Empty when not known.
+static std::string software_group(const std::string& s) {
+    static const char* const known[][2] = {
+        { "GPU4PySCF", "GPU4PySCF" }, { "PySCF", "PySCF" }, { "VeloxChem", "VLX" }, { "ORCA", "ORCA" },
+        { "TURBOMOLE", "TURBOMOLE" }, { "Q-Chem", "Q-Chem" }, { "Psi4", "Psi4" }, { "TeraChem", "TeraChem" },
+        { "QUICK", "QUICK" }, { "GAMESS", "GAMESS" }, { "MRCC", "MRCC" }, { "MiMiC", "MiMiC" }, { "GROMACS", "GROMACS" },
+        { "Amber", "Amber" }, { "OpenMM", "OpenMM" }, { "DeePMD", "DeePMD-kit" }, { "Allegro", "Allegro" },
+        { "Anton", "Anton" }, { "DFT-FE", "DFT-FE" },
+    };
+    for (const auto& k : known) {
+        if (s.find(k[0]) != std::string::npos) return k[1];
+    }
+    if (s.empty() || s == "not recorded") return "";
+    std::string g = s.substr(0, s.find(" ("));
+    const size_t sp = g.rfind(' ');
+    if (sp != std::string::npos && sp + 1 < g.size() && std::isdigit((unsigned char)g[sp + 1])) g.resize(sp);
+    return g;
+}
+
+// Your own runs are white, as their points; other codes in turn, the most points first
+static const ImVec4 VLX_COLOR(0.92f, 0.92f, 0.95f, 1.0f);
+static const ImVec4 software_palette[] = {
+    ImVec4(0.95f, 0.40f, 0.35f, 1.0f), ImVec4(0.35f, 0.65f, 1.00f, 1.0f), ImVec4(0.30f, 0.85f, 0.55f, 1.0f),
+    ImVec4(0.95f, 0.80f, 0.30f, 1.0f), ImVec4(0.80f, 0.45f, 0.95f, 1.0f), ImVec4(0.40f, 0.90f, 0.90f, 1.0f),
+    ImVec4(1.00f, 0.60f, 0.20f, 1.0f), ImVec4(0.95f, 0.55f, 0.75f, 1.0f), ImVec4(0.65f, 0.85f, 0.35f, 1.0f),
 };
 
-static const Region region_defs[] = {
-    { "QM", ImVec4(0.95f, 0.55f, 0.20f, 1.0f) },
-    { "ML", ImVec4(0.65f, 0.40f, 0.90f, 1.0f) },
-    { "MM", ImVec4(0.20f, 0.65f, 0.90f, 1.0f) },
+static const struct { const char* name; ImVec4 color; } family_colors[] = {
+    { "QM",    ImVec4(0.95f, 0.55f, 0.20f, 1.0f) },
+    { "ML",    ImVec4(0.65f, 0.40f, 0.90f, 1.0f) },
+    { "MM",    ImVec4(0.20f, 0.65f, 0.90f, 1.0f) },
+    { "QM/MM", ImVec4(0.55f, 0.80f, 0.45f, 1.0f) },
 };
-
-static constexpr int NUM_REGIONS = (int)(sizeof(region_defs) / sizeof(region_defs[0]));
 
 // A calculation: a literature reference point or an own run
 struct Point {
     std::string family_name, task, method, system, software, hardware, energy_src, assumption, steps_note, citation, link;
+    std::string software_name;      // Its software zone's name
     int64_t atoms = -1;
     double steps = -1.0;
-    int family = -1;                // Its region; -1 for a family without one
+    int task_class = Task_Other;
+    int hw_class = Hw_Other;
     double x_value[XMode_Count];    // Atom-steps, System Time (s); -1 when not available
     double value[Axis_Count];       // X of the current mode, s, kWh; -1 when not available
     double xpos[XMode_Count];       // On the map (log10), per mode
@@ -238,16 +320,77 @@ static double seg_dist2(const double p[3], const double a[3], const double b[3],
     return d2;
 }
 
+// LAYERS
+// A layer is the points that pass its filter, split into zones (by family, software or hardware): one layer, many
+// zones, each a contour of its points, shown or not in the layer's legend. A point in several layers is drawn once,
+// in the colour of the topmost.
+
+enum Source { Source_All, Source_Literature, Source_Runs, Source_Count };
+static const char* source_lbl[Source_Count] = { "Literature and own runs", "Literature", "Own runs" };
+
+enum SplitBy { Split_None, Split_Family, Split_Software, Split_Hardware, Split_Count };
+static const char* split_lbl[Split_Count] = { "Nothing", "Family", "Software (CPU / GPU)", "Hardware" };
+
+enum Style { Style_Points, Style_Volume, Style_Both, Style_Count };
+static const char* style_lbl[Style_Count] = { "Points", "Volume", "Both" };
+
+struct Zone {
+    std::string name;
+    ImVec4 color;
+    bool show = true;
+    int num_points = 0;                 // All its points, placed or not
+    Contour contour[XMode_Count];
+    bool built[XMode_Count] = {};       // Built when first needed
+};
+
+struct Layer {
+    uint32_t id = 0;
+    char name[64] = {};
+    bool visible = true;
+    ImVec4 color = ImVec4(1, 1, 1, 1);  // Its points and zone when not split
+    float opacity = 0.25f;
+    int style = Style_Points;
+    // Filter
+    int source = Source_All;
+    int family = -1;                    // Index in family_colors; -1 for any
+    std::string software;               // Empty for any
+    int task = Task_All;
+    int hw = Hw_All;
+    int split_by = Split_None;
+    int radius_by = Radius_Auto;
+    bool others_grey = true;            // Of both: the points of zones not shown in grey, as context, else not drawn            // The points' radius by the molecule's size, else all alike
+
+    std::vector<Zone> zones;
+    std::vector<int> member;            // Per point: its zone, -1 when not in the layer
+    bool dirty = true;                  // Filter or split changed: zones and members to make again
+
+    bool points() const { return style != Style_Volume; }
+    bool volumes() const { return style != Style_Points; }
+};
+
 struct CompChemSpace : viamd::EventHandler {
     bool show_window = false;
 
-    Region regions[NUM_REGIONS];
-    float opacity = 0.25f;
+    std::vector<Layer> layers;          // The first on top
+    uint32_t next_layer_id = 1;
+    uint32_t selected_layer = 0;
+    bool show_sidebar = true;
+    std::vector<std::string> software_names;    // All the codes, the most points first
     bool shading = true;
     bool shadows = true;
     bool perspective = false;
-    bool reset_view = false;
-    bool reset_limits = false;
+    // The view (plot_input.h): left-drag turns (ImPlot3D), the wheel and middle-drag zoom towards what is under the
+    // pointer, right-drag pans, double-click off the box shows all of the map, on a wall turns to face it. Zooming and
+    // panning are of the ranges shown; the box stays the same, fitted to the plot.
+    struct View {
+        double lo[Axis_Count] = {}, hi[Axis_Count] = {};    // The ranges shown, within the map's limits
+        float scale = 1.0f;             // ImPlot3D's view scale: the box fitted to the plot
+        int preset = -1;                // A rotation to turn to, then -1
+        bool panning = false;
+        bool dollying = false;
+        bool over_box = false;          // Of the last frame: the pointer over a wall of the box
+        double anchor[Axis_Count] = {}; // What a middle-drag zooms towards
+    } view;
     int x_mode = XMode_AtomSteps;
 
     Ticks x_ticks[XMode_Count];
@@ -255,8 +398,12 @@ struct CompChemSpace : viamd::EventHandler {
 
     std::vector<Point> points;
     int hovered = -1;
-    bool show_references = true;
-    bool show_runs = true;
+    // Per point, this frame: drawn or not, its colour and whether it is only context (a zone not shown)
+    std::vector<ImVec4> point_col;
+    std::vector<char> point_vis, point_dim, point_radius_by;   // point_radius_by: resolved, never Auto
+    // log10 of the smallest and largest atoms and steps of the points shown, for the radius (see fit_radius)
+    double radius_lo[Radius_Count] = {}, radius_hi[Radius_Count] = {};
+    bool radius_used[Radius_Count] = {};
 
     // Scratch, per mesh drawn
     std::vector<double> vx, vy, vz;
@@ -291,18 +438,18 @@ struct CompChemSpace : viamd::EventHandler {
     }
 
     void init() {
-        for (int i = 0; i < NUM_REGIONS; ++i) regions[i] = region_defs[i];
         load_cases(REFERENCES_FILE, true);
         load_cases(RUNS_FILE, false);
-        for (int i = 0; i < NUM_REGIONS; ++i) {
-            for (int m = 0; m < XMode_Count; ++m) build_contour(i, m);
-        }
+        init_software_names();
+        add_default_layers();
         set_x_mode(x_mode);
+        view_show_all();
 
         {
             static const char* units[] = { "", "k", "M", "G", "T", "P", "E" };
             static const int   exps[]  = { 0, 3, 6, 9, 12, 15, 18 };
             decade_ticks(x_ticks[XMode_AtomSteps], 0, 18, units, exps, 7);
+            decade_ticks(x_ticks[XMode_SystemSize], 0, 10, units, exps, 4);
         }
         {
             static const char* units[] = { "fs", "ps", "ns", "\xC2\xB5s", "ms", "s" };
@@ -315,6 +462,7 @@ struct CompChemSpace : viamd::EventHandler {
         }
         {
             Ticks& t = ticks[Axis_ExecutionTime];
+            t.add(-1.0, "0.1 s");
             t.add(0.0, "1 s");
             t.add(std::log10(60.0), "1 min");
             t.add(std::log10(3600.0), "1 h");
@@ -325,9 +473,9 @@ struct CompChemSpace : viamd::EventHandler {
             t.finish();
         }
         {
-            static const char* units[] = { "Wh", "kWh", "MWh", "GWh" };
-            static const int   exps[]  = { -3, 0, 3, 6 };
-            decade_ticks(ticks[Axis_Energy], -4, 6, units, exps, 4);
+            static const char* units[] = { "mWh", "Wh", "kWh", "MWh", "GWh" };
+            static const int   exps[]  = { -6, -3, 0, 3, 6 };
+            decade_ticks(ticks[Axis_Energy], (int)axis_min[Axis_Energy], (int)axis_max[Axis_Energy], units, exps, 5);
         }
 
         for (int j = 0; j + 1 < SHADOW_GRID; ++j) {
@@ -346,6 +494,206 @@ struct CompChemSpace : viamd::EventHandler {
             p.pos[Axis_X] = p.xpos[mode];
         }
         hovered = -1;
+    }
+
+    void init_software_names() {
+        std::vector<std::pair<int, std::string>> n;
+        for (const Point& p : points) {
+            if (p.software_name.empty()) continue;
+            auto it = std::find_if(n.begin(), n.end(), [&](const auto& e) { return e.second == p.software_name; });
+            if (it == n.end()) n.push_back({ 1, p.software_name });
+            else it->first += 1;
+        }
+        std::stable_sort(n.begin(), n.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        software_names.clear();
+        for (auto& e : n) software_names.push_back(e.second);
+    }
+
+    Layer& add_layer(const char* name, int style, int source, int split_by, ImVec4 color) {
+        layers.push_back({});
+        Layer& l = layers.back();
+        l.id = next_layer_id++;
+        snprintf(l.name, sizeof(l.name), "%s", name);
+        l.style = style;
+        l.source = source;
+        l.split_by = split_by;
+        l.color = color;
+        selected_layer = l.id;
+        return l;
+    }
+
+    // Own runs over the software zones over the family regions; the software zones hidden at first
+    void add_default_layers() {
+        add_layer("Own runs", Style_Points, Source_Runs, Split_None, VLX_COLOR);
+        add_layer("Software", Style_Both, Source_All, Split_Software, VLX_COLOR).visible = false;
+        add_layer("Regions", Style_Volume, Source_All, Split_Family, VLX_COLOR);
+        add_layer("Reference points", Style_Points, Source_Literature, Split_Family, VLX_COLOR);
+        selected_layer = layers[0].id;
+    }
+
+    Layer* find_layer(uint32_t id) {
+        for (Layer& l : layers) if (l.id == id) return &l;
+        return nullptr;
+    }
+
+    bool passes_filter(const Layer& l, const Point& p) const {
+        if (l.source == Source_Literature && !p.literature) return false;
+        if (l.source == Source_Runs && p.literature) return false;
+        if (l.family >= 0 && p.family_name != family_colors[l.family].name) return false;
+        if (!l.software.empty() && p.software_name != l.software) return false;
+        return (l.task == Task_All || p.task_class == l.task) && (l.hw == Hw_All || p.hw_class == l.hw);
+    }
+
+    // The zone a point of the layer goes to: VLX and VLX-GPU apart
+    std::string zone_key(const Layer& l, const Point& p) const {
+        switch (l.split_by) {
+        case Split_Family:   return p.family_name.empty() ? "Other" : p.family_name;
+        case Split_Software: {
+            const std::string s = p.software_name.empty() ? "Other" : p.software_name;
+            return p.hw_class == Hw_GPU ? s + "-GPU" : s;
+        }
+        case Split_Hardware: return hw_lbl[p.hw_class == Hw_All ? Hw_Other : p.hw_class];
+        default:             return l.name;
+        }
+    }
+
+    ImVec4 zone_color(const Layer& l, const std::string& key, int k) const {
+        static const int np = (int)(sizeof(software_palette) / sizeof(software_palette[0]));
+        if (l.split_by == Split_None) return l.color;
+        if (l.split_by == Split_Family) {
+            for (const auto& f : family_colors) if (key == f.name) return f.color;
+        }
+        if (l.split_by == Split_Software && (key == "VLX" || key == "VLX-GPU")) return VLX_COLOR;
+        return software_palette[k % np];
+    }
+
+    // The zones from the filter and the split, kept in the order of the codes (the most points first); a zone that was
+    // there keeps its colour and whether it is shown
+    void update_layer(Layer& l) {
+        if (!l.dirty) return;
+        l.dirty = false;
+        std::vector<Zone> old = std::move(l.zones);
+        l.zones.clear();
+        l.member.assign(points.size(), -1);
+        std::vector<std::string> keys;
+        for (const Point& p : points) {
+            if (!passes_filter(l, p)) continue;
+            const std::string k = zone_key(l, p);
+            if (std::find(keys.begin(), keys.end(), k) == keys.end()) keys.push_back(k);
+        }
+        auto rank = [&](const std::string& k) -> int {
+            if (l.split_by == Split_Family) {
+                for (int i = 0; i < (int)MD_COUNTOF(family_colors); ++i) if (k == family_colors[i].name) return i;
+            } else if (l.split_by == Split_Software) {
+                const std::string b = k.size() > 4 && k.compare(k.size() - 4, 4, "-GPU") == 0 ? k.substr(0, k.size() - 4) : k;
+                for (int i = 0; i < (int)software_names.size(); ++i) if (b == software_names[i]) return 2 * i + (b != k);
+            } else if (l.split_by == Split_Hardware) {
+                for (int i = 0; i < Hw_Count; ++i) if (k == hw_lbl[i]) return i;
+            }
+            return INT_MAX;
+        };
+        std::stable_sort(keys.begin(), keys.end(), [&](const std::string& a, const std::string& b) { return rank(a) < rank(b); });
+        int pal = 0;
+        for (const std::string& k : keys) {
+            Zone z;
+            z.name = k;
+            const bool coded = l.split_by == Split_Software && (k == "VLX" || k == "VLX-GPU");
+            z.color = zone_color(l, k, coded || l.split_by == Split_Family ? 0 : pal++);
+            // The codes you would compare against shown at first
+            z.show = l.split_by != Split_Software || k == "VLX" || k == "VLX-GPU" || k == "ORCA" || k == "GPU4PySCF";
+            for (const Zone& o : old) {
+                if (o.name == k) { z.color = o.color; z.show = o.show; }
+            }
+            l.zones.push_back(std::move(z));
+        }
+        for (size_t i = 0; i < points.size(); ++i) {
+            if (!passes_filter(l, points[i])) continue;
+            const std::string k = zone_key(l, points[i]);
+            const int zi = (int)(std::find(keys.begin(), keys.end(), k) - keys.begin());
+            l.member[i] = zi;
+            l.zones[zi].num_points += 1;
+        }
+    }
+
+    // A zone of family regions is a volume of however few points; any other needs a few
+    static bool can_be_volume(const Layer& l, const Zone& z) {
+        return z.num_points >= (l.split_by == Split_Family ? 1 : MIN_ZONE_POINTS);
+    }
+
+    const Contour& contour(Layer& l, int zi) {
+        Zone& z = l.zones[zi];
+        if (!z.built[x_mode]) build_contour(l, zi, x_mode);
+        return z.contour[x_mode];
+    }
+
+    // Per point, the topmost visible layer of points that has it: its zone's colour, or grey and faint when the zone
+    // is not shown and the layer is of both (context for the zones shown); not drawn when it is of points only
+    void resolve_points() {
+        const size_t n = points.size();
+        point_col.assign(n, ImVec4(1, 1, 1, 1));
+        point_vis.assign(n, 0);
+        point_dim.assign(n, 0);
+        point_radius_by.assign(n, Radius_Fixed);
+        for (size_t i = 0; i < n; ++i) {
+            if (!points[i].placed(x_mode)) continue;
+            for (const Layer& l : layers) {
+                if (!l.visible || !l.points() || l.member[i] < 0) continue;
+                const Zone& z = l.zones[l.member[i]];
+                if (!z.show && (l.style != Style_Both || !l.others_grey)) continue;
+                point_vis[i] = 1;
+                point_dim[i] = !z.show;
+                point_radius_by[i] = (char)resolved_radius(l);
+                point_col[i] = z.show ? z.color : ImVec4(0.55f, 0.55f, 0.58f, 1.0f);
+                if (z.show) break;
+            }
+        }
+        fit_radius();
+    }
+
+    int resolved_radius(const Layer& l) const {
+        if (l.radius_by != Radius_Auto) return l.radius_by;
+        return x_mode == XMode_SystemSize ? Radius_Steps : Radius_Atoms;
+    }
+
+    // log10 of what a point's radius shows, false when it does not have it
+    static bool radius_value(const Point& p, int by, double* v) {
+        const double x = by == Radius_Atoms ? (double)p.atoms : by == Radius_Steps ? p.steps : -1.0;
+        if (!(x > 0.0)) return false;
+        *v = std::log10(x);
+        return true;
+    }
+
+    // The range of the radius: of the points shown, at least a decade wide
+    void fit_radius() {
+        for (int b = 0; b < Radius_Count; ++b) {
+            radius_lo[b] = DBL_MAX;
+            radius_hi[b] = -DBL_MAX;
+            radius_used[b] = false;
+        }
+        for (size_t i = 0; i < points.size(); ++i) {
+            if (!point_vis[i]) continue;
+            const int b = point_radius_by[i];
+            double v;
+            if (!radius_value(points[i], b, &v)) continue;
+            radius_used[b] = true;
+            radius_lo[b] = MD_MIN(radius_lo[b], v);
+            radius_hi[b] = MD_MAX(radius_hi[b], v);
+        }
+        for (int b = 0; b < Radius_Count; ++b) {
+            if (!radius_used[b]) continue;
+            const double span = radius_hi[b] - radius_lo[b];
+            if (span < 1.0) {
+                const double mid = 0.5 * (radius_lo[b] + radius_hi[b]);
+                radius_lo[b] = mid - 0.5;
+                radius_hi[b] = mid + 0.5;
+            }
+        }
+    }
+
+    // The radius, in NDC, of a value (log10) shown by b: its area even between the smallest and the largest
+    double radius_of(int b, double v) const {
+        const double t = MD_CLAMP((v - radius_lo[b]) / (radius_hi[b] - radius_lo[b]), 0.0, 1.0);
+        return std::sqrt(RADIUS_MIN * RADIUS_MIN + t * (RADIUS_MAX * RADIUS_MAX - RADIUS_MIN * RADIUS_MIN));
     }
 
     // Latitude-longitude unit sphere
@@ -370,19 +718,23 @@ struct CompChemSpace : viamd::EventHandler {
         }
     }
 
-    // The contour of region i for X mode m, from its literature points (campaigns, aggregates of many jobs, excluded)
-    void build_contour(int i, int m) {
-        Contour& ct = regions[i].contour[m];
+    // The contour of zone zi of layer l for X mode m, from its points placed. Campaigns, aggregates of many jobs, are left out.
+    void build_contour(Layer& l, int zi, int m) {
+        Zone& r = l.zones[zi];
+        r.built[m] = true;
+        Contour& ct = r.contour[m];
+        ct = Contour{};
         std::vector<double> u[Axis_Count];
-        for (const Point& p : points) {
-            if (!p.literature || p.campaign || p.family != i || !p.placed(m)) continue;
+        for (size_t pi = 0; pi < points.size(); ++pi) {
+            const Point& p = points[pi];
+            if (l.member[pi] != zi || p.campaign || !p.placed(m)) continue;
             for (int a = 0; a < Axis_Count; ++a) {
                 const double x = a == Axis_X ? p.xpos[m] : p.pos[a];
                 u[a].push_back((x - lim_min(a, m)) / (lim_max(a, m) - lim_min(a, m)));
             }
         }
         ct.num_refs = (int)u[0].size();
-        if (ct.num_refs == 0) return;
+        if (ct.num_refs == 0 || !can_be_volume(l, r)) return;
 
         const int n = CONTOUR_GRID;
         const double h = 1.0 / (n - 1);
@@ -428,18 +780,36 @@ struct CompChemSpace : viamd::EventHandler {
         const int ne = (int)edges.size() / 2;
         const bool all_axes[3] = { true, true, true };
 
+        // Splatted: each Gaussian, and each tube, only over the nodes within reach (beyond, below 1e-4: nothing that
+        // moves the contour), the boundary left at 0 so that the contour closes inside the box, flat against a wall it reaches
+        const double reach = std::sqrt(std::log(1e4) / k2);
+        auto node_range = [&](double lo, double hi, int& g0, int& g1) {
+            g0 = MD_MAX(1, (int)std::ceil((lo - reach) / h));
+            g1 = MD_MIN(n - 2, (int)std::floor((hi + reach) / h));
+        };
         std::vector<float> f((size_t)n * n * n, 0.0f);
-        for (int k = 1; k < n - 1; ++k) for (int j = 1; j < n - 1; ++j) for (int i0 = 1; i0 < n - 1; ++i0) {
-            // The boundary stays at 0: the contour closes inside the box, flat against a wall it reaches
-            float s = 0.0f;
-            for (int q = 0; q < np; ++q) s += e[0][(size_t)q * n + i0] * e[1][(size_t)q * n + j] * e[2][(size_t)q * n + k];
-            const double g[3] = { i0 * h, j * h, k * h };
-            for (int b = 0; b < ne && s < 1.0f; ++b) {
-                const double d2 = seg_dist2(g, &pt[(size_t)edges[2 * b] * 3], &pt[(size_t)edges[2 * b + 1] * 3], all_axes);
-                s = MD_MAX(s, (float)std::exp(-d2 * k2));
+        for (int q = 0; q < np; ++q) {
+            int lo[3], hi[3];
+            for (int a = 0; a < 3; ++a) node_range(u[a][q], u[a][q], lo[a], hi[a]);
+            for (int k = lo[2]; k <= hi[2]; ++k) for (int j = lo[1]; j <= hi[1]; ++j) {
+                const float ejk = e[1][(size_t)q * n + j] * e[2][(size_t)q * n + k];
+                float* row = &f[((size_t)k * n + j) * n];
+                for (int i0 = lo[0]; i0 <= hi[0]; ++i0) row[i0] += e[0][(size_t)q * n + i0] * ejk;
             }
-            f[((size_t)k * n + j) * n + i0] = s;
         }
+        std::vector<float> tubes((size_t)n * n * n, 0.0f);
+        for (int b = 0; b < ne; ++b) {
+            const double* pa = &pt[(size_t)edges[2 * b] * 3];
+            const double* pb = &pt[(size_t)edges[2 * b + 1] * 3];
+            int lo[3], hi[3];
+            for (int a = 0; a < 3; ++a) node_range(MD_MIN(pa[a], pb[a]), MD_MAX(pa[a], pb[a]), lo[a], hi[a]);
+            for (int k = lo[2]; k <= hi[2]; ++k) for (int j = lo[1]; j <= hi[1]; ++j) for (int i0 = lo[0]; i0 <= hi[0]; ++i0) {
+                const double g[3] = { i0 * h, j * h, k * h };
+                float& t = tubes[((size_t)k * n + j) * n + i0];
+                t = MD_MAX(t, (float)std::exp(-seg_dist2(g, pa, pb, all_axes) * k2));
+            }
+        }
+        for (size_t v = 0; v < f.size(); ++v) f[v] = MD_MAX(f[v], tubes[v]);
 
         std::vector<double> pos[3], grad[3];
         march_tetrahedra(f, n, CONTOUR_ISO, pos, grad, ct.idx);
@@ -494,8 +864,7 @@ struct CompChemSpace : viamd::EventHandler {
     // ImPlot3D has no lighting: shaded per corner (Gouraud), in view space so the light follows the viewer. The NDC box is
     // turned by the plot's rotation into view space, the eye along +z (NDCToPixels). The edges are more opaque than
     // the middle, as of a translucent shell seen through: the outline of the volume reads, and what is behind it too.
-    void draw_region(const ImPlot3DPlot& plot, const Region& r) {
-        const Contour& ct = r.contour[x_mode];
+    void draw_region(const ImPlot3DPlot& plot, const Layer& l, const Zone& r, const Contour& ct) {
         if (ct.idx.empty()) return;
 
         // The field's gradient is along the normalized axes; in NDC each axis is stretched by NDCScale / its shown share
@@ -521,7 +890,7 @@ struct CompChemSpace : viamd::EventHandler {
                 spec = hs > 0.0 ? 0.3f * (float)std::pow(hs, 64.0) : 0.0f;
             }
             const float edge = 1.0f - (float)std::fabs(n.z);
-            const float alpha = MD_MIN(1.0f, opacity * (0.4f + 1.8f * edge * edge));
+            const float alpha = MD_MIN(1.0f, l.opacity * (0.4f + 1.8f * edge * edge));
             const ImVec4 col(MD_MIN(1.0f, r.color.x * shade + spec), MD_MIN(1.0f, r.color.y * shade + spec),
                              MD_MIN(1.0f, r.color.z * shade + spec), MD_MIN(1.0f, alpha + spec));
             fill[k] = ImGui::ColorConvertFloat4ToU32(col);
@@ -530,20 +899,19 @@ struct CompChemSpace : viamd::EventHandler {
         ImPlot3DSpec spec;
         spec.FillColors = fill.data();
         spec.Flags = ImPlot3DMeshFlags_NoFit | ImPlot3DMeshFlags_NoLines | ImPlot3DMeshFlags_NoMarkers;
-        char id[32];
-        snprintf(id, sizeof(id), "%s##region", r.name);
+        char id[64];
+        snprintf(id, sizeof(id), "%s##region%u", r.name.c_str(), l.id);
         ImPlot3D::PlotMesh(id, ct.x.data(), ct.y.data(), ct.z.data(), ct.idx.data(), (int)ct.x.size(), (int)ni, spec);
 
         ImPlot3D::PushStyleColor(ImPlot3DCol_InlayText, ImVec4(r.color.x, r.color.y, r.color.z, 1.0f));
-        ImPlot3D::PlotText(r.name, ct.label[0], ct.label[1], ct.label[2], 0.0, ImVec2(0, -10));
+        ImPlot3D::PlotText(r.name.c_str(), ct.label[0], ct.label[1], ct.label[2], 0.0, ImVec2(0, -10));
         ImPlot3D::PopStyleColor();
     }
 
     // The region's shadow on each of the three walls at the back of the box (those facing the eye, where ImPlot3D
     // draws the grid): the density of its points seen down the axis, fading from where they gather to nothing
-    void draw_shadows(const ImPlot3DPlot& plot, const Region& r) {
-        const Contour& ct = r.contour[x_mode];
-        if (ct.num_refs == 0) return;
+    void draw_shadows(const ImPlot3DPlot& plot, const Layer& l, const Zone& r, const Contour& ct) {
+        if (ct.shadow[0].empty()) return;
         const int ns = SHADOW_GRID;
         for (int a = 0; a < Axis_Count; ++a) {
             ImPlot3DPoint out(0, 0, 0);
@@ -575,8 +943,8 @@ struct CompChemSpace : viamd::EventHandler {
                 fill[k] = ImGui::ColorConvertFloat4ToU32(ImVec4(r.color.x, r.color.y, r.color.z, alpha * d * d));
             }
 
-            char id[48];
-            snprintf(id, sizeof(id), "%s##shadow%d", r.name, a);
+            char id[80];
+            snprintf(id, sizeof(id), "%s##shadow%u_%d", r.name.c_str(), l.id, a);
             ImPlot3DSpec fs;
             fs.FillColors = fill.data();
             fs.Flags = ImPlot3DMeshFlags_NoFit | ImPlot3DMeshFlags_NoLines | ImPlot3DMeshFlags_NoMarkers;
@@ -641,12 +1009,13 @@ struct CompChemSpace : viamd::EventHandler {
             for (size_t k = 0; k < ref_id.size(); ++k) {
                 if (ref_id[k] == ref) { pt.citation = ref_cite[k]; pt.link = ref_link[k]; }
             }
-            for (int i = 0; i < NUM_REGIONS; ++i) {
-                if (pt.family_name == regions[i].name) pt.family = i;
-            }
+            pt.software_name = software_group(pt.software);
+            pt.task_class = classify_task(pt.task);
+            pt.hw_class = classify_hardware(pt.hardware);
 
             pt.x_value[XMode_AtomSteps] = pt.atoms > 0 && pt.steps > 0.0 ? (double)pt.atoms * pt.steps : -1.0;
             pt.x_value[XMode_SystemTime] = num(md_json_get(c, MD_STR_LIT("system_time_s")));
+            pt.x_value[XMode_SystemSize] = pt.atoms > 0 ? (double)pt.atoms : -1.0;
             for (int m = 0; m < XMode_Count; ++m) {
                 const double v = pt.x_value[m];
                 // A System Time of 0 is a static calculation, at the low end of the axis
@@ -672,19 +1041,6 @@ struct CompChemSpace : viamd::EventHandler {
         return n;
     }
 
-    ImVec4 point_color(const Point& p) const {
-        if (!p.literature) return ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
-        if (p.family >= 0) return regions[p.family].color;
-        return ImVec4(0.55f, 0.80f, 0.45f, 1.0f);   // A family without a region (QM/MM)
-    }
-
-    bool point_visible(const Point& p) const {
-        if (!p.placed(x_mode)) return false;
-        if (p.literature && !show_references) return false;
-        if (!p.literature && !show_runs) return false;
-        return p.family < 0 || regions[p.family].show;
-    }
-
     // All points as one mesh, so that ImPlot3D sorts their triangles together. Constant size on screen: the half
     // extent along each axis is the same in NDC.
     void draw_points(const ImPlot3DPlot& plot) {
@@ -694,8 +1050,8 @@ struct CompChemSpace : viamd::EventHandler {
         const ImPlot3DPoint H = (L + ImPlot3DPoint(0, 0, 1)).Normalized();
         for (size_t k = 0; k < points.size(); ++k) {
             const Point& p = points[k];
-            if (!point_visible(p)) continue;
-            const double r_ndc = (int)k == hovered ? 0.04 : (p.literature ? 0.022 : 0.03);
+            if (!point_vis[k]) continue;
+            const double r_ndc = point_radius(k) * ((int)k == hovered ? 1.4 : 1.0);
             double h[3];
             for (int a = 0; a < Axis_Count; ++a) {
                 const ImPlot3DAxis& ax = plot.Axes[a];
@@ -707,10 +1063,10 @@ struct CompChemSpace : viamd::EventHandler {
                 vy.push_back(p.pos[1] + h[1] * point_sphere_y[i]);
                 vz.push_back(p.pos[2] + h[2] * point_sphere_z[i]);
             }
-            const ImVec4 c = point_color(p);
+            const ImVec4 c = point_col[k];
             // Estimated energies are lighter: what is measured stands out
             const bool measured = p.energy_src == "measured" || p.energy_src == "derived";
-            const float alpha = measured || !p.literature ? 1.0f : 0.8f;
+            const float alpha = point_dim[k] ? 0.35f : (measured || !p.literature ? 1.0f : 0.8f);
             for (size_t j = 0; j < ni; ++j) {
                 const unsigned v = point_sphere_idx[j];
                 pidx.push_back(base + v);
@@ -743,21 +1099,203 @@ struct CompChemSpace : viamd::EventHandler {
     // The point under the mouse: the nearest on screen within its radius
     void find_hovered(const ImPlot3DPlot& plot) {
         hovered = -1;
-        if (!plot.Hovered) return;
+        if (!plot.Hovered || plot_input_navigating() || view.panning || view.dollying) return;
         const ImVec2 m = ImGui::GetMousePos();
-        float best = 10.0f * 10.0f;
+        float best = FLT_MAX;
         for (size_t k = 0; k < points.size(); ++k) {
-            if (!point_visible(points[k])) continue;
+            if (!point_vis[k]) continue;
             const ImVec2 s = ImPlot3D::PlotToPixels(points[k].pos[0], points[k].pos[1], points[k].pos[2]);
             const float d = (s.x - m.x) * (s.x - m.x) + (s.y - m.y) * (s.y - m.y);
-            if (d < best) { best = d; hovered = (int)k; }
+            // Within its radius on screen, at least 6 px
+            const float r = MD_MAX(6.0f, (float)point_radius(k) * plot.GetViewScale());
+            if (d < r * r && d < best) { best = d; hovered = (int)k; }
         }
     }
 
-    void draw_card(const Point& p) {
+    // The radius of a point, in NDC (see radius_of); fixed, or without what it would show: the size of before
+    double point_radius(size_t k) const {
+        const Point& p = points[k];
+        const int b = point_radius_by[k];
+        double v;
+        if (b == Radius_Fixed || !radius_used[b] || !radius_value(p, b, &v)) return p.literature ? 0.022 : 0.03;
+        return radius_of(b, v);
+    }
+
+    // At the bottom left of the plot, per what the radii of the points shown show: the smallest, middle and largest
+    void draw_radius_legend(const ImPlot3DPlot& plot) {
+        ImDrawList* dl = ImPlot3D::GetPlotDrawList();
+        const float px = plot.GetViewScale();     // Pixels per NDC unit, as the spheres (without perspective)
+        const ImRect r = plot.PlotRect;
+        float y = r.Max.y - 10.0f;
+        const ImU32 fill = IM_COL32(150, 150, 158, 200), text = ImGui::GetColorU32(ImGuiCol_TextDisabled);
+        for (int b = Radius_Steps; b >= Radius_Atoms; --b) {
+            if (!radius_used[b]) continue;
+            const double vals[3] = { radius_lo[b], 0.5 * (radius_lo[b] + radius_hi[b]), radius_hi[b] };
+            const float rmax = (float)radius_of(b, vals[2]) * px;
+            const float cy = y - rmax;
+            float x = r.Min.x + 12.0f;
+            const char* title = b == Radius_Atoms ? "Radius: atoms" : "Radius: steps";
+            dl->AddText(ImVec2(x, cy - ImGui::GetTextLineHeight() * 0.5f), text, title);
+            x += ImGui::CalcTextSize(title).x + 10.0f;
+            for (double v : vals) {
+                const float rp = (float)radius_of(b, v) * px;
+                dl->AddCircleFilled(ImVec2(x + rp, cy), rp, fill);
+                const std::string lbl = fmt_count(std::pow(10.0, v));
+                dl->AddText(ImVec2(x + 2.0f * rp + 4.0f, cy - ImGui::GetTextLineHeight() * 0.5f), text, lbl.c_str());
+                x += 2.0f * rp + 4.0f + ImGui::CalcTextSize(lbl.c_str()).x + 12.0f;
+            }
+            y = cy - rmax - 8.0f;
+        }
+    }
+
+    static double estimated_size(const Point& p) { return p.atoms > 0 ? 1.5 * std::cbrt((double)p.atoms) : -1.0; }
+
+    void view_show_all() {
+        for (int a = 0; a < Axis_Count; ++a) {
+            view.lo[a] = lim_min(a, x_mode);
+            view.hi[a] = lim_max(a, x_mode);
+        }
+    }
+
+    // The ranges scaled by f about the point c (f < 1 zooms in): c stays where it is on the screen. Kept within the map,
+    // slid back into it rather than cut, and no narrower than VIEW_MIN_SPAN.
+    void view_zoom(const double c[Axis_Count], double f) {
+        for (int a = 0; a < Axis_Count; ++a) {
+            const double L = lim_min(a, x_mode), H = lim_max(a, x_mode);
+            const double span = view.hi[a] - view.lo[a];
+            const double ns = MD_CLAMP(span * f, VIEW_MIN_SPAN, H - L);
+            const double k = ns / span;
+            double lo = c[a] - (c[a] - view.lo[a]) * k;
+            lo = MD_CLAMP(lo, L, H - ns);
+            view.lo[a] = lo;
+            view.hi[a] = lo + ns;
+        }
+    }
+
+    void view_pan(const double d[Axis_Count]) {
+        for (int a = 0; a < Axis_Count; ++a) {
+            const double L = lim_min(a, x_mode), H = lim_max(a, x_mode);
+            const double span = view.hi[a] - view.lo[a];
+            const double lo = MD_CLAMP(view.lo[a] + d[a], L, H - span);
+            view.lo[a] = lo;
+            view.hi[a] = lo + span;
+        }
+    }
+
+    // Where the ray through a pixel enters and leaves the box shown (its parameters), false when it misses
+    bool view_ray_box(const ImPlot3DRay& ray, double* t_in, double* t_out, int* exit_axis) const {
+        const double o[3] = { ray.Origin.x, ray.Origin.y, ray.Origin.z };
+        const double d[3] = { ray.Direction.x, ray.Direction.y, ray.Direction.z };
+        double a0 = -DBL_MAX, a1 = DBL_MAX;
+        int out = -1;
+        for (int k = 0; k < 3; ++k) {
+            if (std::fabs(d[k]) < 1e-12) {
+                if (o[k] < view.lo[k] || o[k] > view.hi[k]) return false;
+                continue;
+            }
+            double a = (view.lo[k] - o[k]) / d[k], b = (view.hi[k] - o[k]) / d[k];
+            if (a > b) std::swap(a, b);
+            a0 = MD_MAX(a0, a);
+            if (b < a1) { a1 = b; out = k; }
+        }
+        if (!(a0 <= a1)) return false;
+        *t_in = a0; *t_out = a1; *exit_axis = out;
+        return true;
+    }
+
+    // What the pointer points at: the point under it, else the middle of the box along the ray through it, else the
+    // middle of the box
+    void view_anchor(const ImPlot3DRay& ray, double c[Axis_Count]) const {
+        if (hovered >= 0) {
+            for (int a = 0; a < Axis_Count; ++a) c[a] = points[hovered].pos[a];
+            return;
+        }
+        double t0, t1;
+        int ax;
+        if (view_ray_box(ray, &t0, &t1, &ax)) {
+            const double t = 0.5 * (t0 + t1);
+            c[0] = ray.Origin.x + ray.Direction.x * t;
+            c[1] = ray.Origin.y + ray.Direction.y * t;
+            c[2] = ray.Origin.z + ray.Direction.z * t;
+        } else {
+            for (int a = 0; a < Axis_Count; ++a) c[a] = 0.5 * (view.lo[a] + view.hi[a]);
+        }
+    }
+
+    // Where a ray meets the plane through the middle of the box, across the line of sight: what a pan drags
+    static bool ray_plane(const ImPlot3DRay& ray, const double c[3], const ImPlot3DPoint& n, double out[3]) {
+        const double dn = ray.Direction.Dot(n);
+        if (std::fabs(dn) < 1e-12) return false;
+        const double t = ((c[0] - ray.Origin.x) * n.x + (c[1] - ray.Origin.y) * n.y + (c[2] - ray.Origin.z) * n.z) / dn;
+        out[0] = ray.Origin.x + ray.Direction.x * t;
+        out[1] = ray.Origin.y + ray.Direction.y * t;
+        out[2] = ray.Origin.z + ray.Direction.z * t;
+        return true;
+    }
+
+    // The mouse, once the plot is set up (plot_input.h); what it changes is of the next frame
+    void view_input(const ImPlot3DPlot& plot) {
+        const ImGuiIO& io = ImGui::GetIO();
+        const ImVec2 mouse = ImGui::GetMousePos();
+        const ImPlot3DRay ray = ImPlot3D::PixelsToPlotRay(mouse);
+        double t0, t1;
+        int exit_axis = -1;
+        const bool on_box = view_ray_box(ray, &t0, &t1, &exit_axis);
+        const bool hov = plot.Hovered && io.KeyMods == ImGuiMod_None;
+        view.over_box = hov && on_box;
+
+        if (hov) {
+            ImGui::SetKeyOwner(ImGuiKey_MouseWheelY, ImGui::GetCurrentWindow()->ID);
+            if (io.MouseWheel != 0.0f) {
+                double c[3];
+                view_anchor(ray, c);
+                view_zoom(c, std::pow(0.85, (double)io.MouseWheel));
+            }
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Right)) view.panning = true;
+            if (ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) {
+                view.dollying = true;
+                view_anchor(ray, view.anchor);
+            }
+            // Off the box: all of the map. On a wall, ImPlot3D turns to face it.
+            if (!on_box && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) view_show_all();
+        }
+        if (view.dollying) {
+            if (!ImGui::IsMouseDown(ImGuiMouseButton_Middle)) view.dollying = false;
+            else if (io.MouseDelta.y != 0.0f) view_zoom(view.anchor, std::exp(0.01 * (double)io.MouseDelta.y));
+        }
+        if (view.panning) {
+            if (!ImGui::IsMouseDown(ImGuiMouseButton_Right)) {
+                view.panning = false;
+            } else if (io.MouseDelta.x != 0.0f || io.MouseDelta.y != 0.0f) {
+                // What is under the pointer follows it: the ranges move the other way
+                const ImPlot3DRay prev = ImPlot3D::PixelsToPlotRay(mouse - io.MouseDelta);
+                const double c[3] = { 0.5 * (view.lo[0] + view.hi[0]), 0.5 * (view.lo[1] + view.hi[1]), 0.5 * (view.lo[2] + view.hi[2]) };
+                double p0[3], p1[3];
+                if (ray_plane(prev, c, ray.Direction, p0) && ray_plane(ray, c, ray.Direction, p1)) {
+                    const double d[3] = { p0[0] - p1[0], p0[1] - p1[1], p0[2] - p1[2] };
+                    view_pan(d);
+                }
+            }
+        }
+
+        // The box fills the plot, with room for the labels. Not while it is turned by hand: it settles after.
+        ImRect box_px(ImVec2(FLT_MAX, FLT_MAX), ImVec2(-FLT_MAX, -FLT_MAX));
+        for (int k = 0; k < 8; ++k) {
+            box_px.Add(ImPlot3D::PlotToPixels(k & 1 ? view.hi[0] : view.lo[0], k & 2 ? view.hi[1] : view.lo[1], k & 4 ? view.hi[2] : view.lo[2]));
+        }
+        const ImVec2 size = ImPlot3D::GetPlotRectSize();
+        if (box_px.GetWidth() > 1.0f && box_px.GetHeight() > 1.0f && !(ImGui::IsMouseDown(ImGuiMouseButton_Left) && plot.Held)) {
+            const float fit = MD_MIN(size.x * 0.80f / box_px.GetWidth(), size.y * 0.78f / box_px.GetHeight());
+            const float target = MD_CLAMP(view.scale * fit, 0.2f, 8.0f);
+            view.scale += (target - view.scale) * 0.5f;
+        }
+    }
+
+    void draw_card(int k) {
+        const Point& p = points[k];
         ImGui::BeginTooltip();
         ImGui::PushTextWrapPos(ImGui::GetFontSize() * 32.0f);
-        const ImVec4 c = point_color(p);
+        const ImVec4 c = point_dim[k] ? ImVec4(1, 1, 1, 1) : point_col[k];
         ImGui::TextColored(c, "%s", p.family_name.c_str());
         ImGui::SameLine();
         ImGui::TextDisabled(p.literature ? (p.campaign ? "literature, campaign" : "literature") : "own run");
@@ -775,6 +1313,7 @@ struct CompChemSpace : viamd::EventHandler {
         std::string sys = p.system;
         if (p.atoms > 0) { snprintf(buf, sizeof(buf), " (%lld atoms)", (long long)p.atoms); sys += buf; }
         row("System", sys);
+        if (p.atoms > 0) { snprintf(buf, sizeof(buf), "~%.0f \xC3\x85 (guessed from the atoms)", estimated_size(p)); row("Size", buf); }
         row("Software", p.software);
         row("Hardware", p.hardware);
         ImGui::Separator();
@@ -785,6 +1324,12 @@ struct CompChemSpace : viamd::EventHandler {
         row("System Time", fmt_system_time(p.x_value[XMode_SystemTime]));
         row("Execution Time", fmt_execution_time(p.value[Axis_ExecutionTime]));
         row("Energy", fmt_energy(p.value[Axis_Energy]) + "  (" + p.energy_src + ")");
+        {
+            const int b = point_radius_by[k];
+            double v;
+            row("Radius", b == Radius_Fixed ? "fixed" : !radius_value(p, b, &v) ? "fixed (unknown)" :
+                          b == Radius_Atoms ? "atoms" : "steps");
+        }
         row("Assumption", p.assumption);
         if (!p.citation.empty()) {
             ImGui::Separator();
@@ -795,94 +1340,372 @@ struct CompChemSpace : viamd::EventHandler {
         ImGui::EndTooltip();
     }
 
-    void draw_controls() {
-        for (int i = 0; i < NUM_REGIONS; ++i) {
-            Region& r = regions[i];
-            ImGui::PushID(i);
-            if (i > 0) ImGui::SameLine();
-            ImGui::ColorEdit3("##col", &r.color.x, ImGuiColorEditFlags_NoInputs);
-            ImGui::SameLine(0, 4);
-            ImGui::Checkbox(r.name, &r.show);
-            if (ImGui::IsItemHovered()) {
-                const int n = r.contour[x_mode].num_refs;
-                if (n > 0) ImGui::SetTooltip("Contour of %d literature reference points", n);
-                else ImGui::SetTooltip("No literature reference points (%s)", REFERENCES_FILE);
+    void draw_toolbar() {
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(6, 2));
+        if (ImGui::Button(ICON_FA_LAYER_GROUP "##layers")) show_sidebar = !show_sidebar;
+        ImGui::SetItemTooltip(show_sidebar ? "Hide the layers" : "Show the layers");
+        ImGui::SameLine();
+        {
+            static const int values[XMode_Count] = { XMode_AtomSteps, XMode_SystemTime, XMode_SystemSize };
+            static const char* const tips[XMode_Count] = {
+                "X: atoms x configurations computed (1 for a single point, System Time / time step for MD)",
+                "X: the time span of the system; static calculations sit at the low end",
+                "X: the atoms of the system; how the cost scales with the size" };
+            int mode = x_mode;
+            density_map_segmented("##xmode", x_lbl, values, XMode_Count, &mode, tips, false);
+            if (mode != x_mode) {
+                set_x_mode(mode);
+                view.lo[Axis_X] = lim_min(Axis_X, x_mode);
+                view.hi[Axis_X] = lim_max(Axis_X, x_mode);
             }
-            ImGui::PopID();
         }
-        ImGui::SameLine(0, 20);
-        ImGui::SetNextItemWidth(120);
-        ImGui::SliderFloat("Opacity", &opacity, 0.05f, 1.0f, "%.2f");
         ImGui::SameLine();
-        ImGui::Checkbox("Shading", &shading);
+        if (ImGui::Button(ICON_FA_CUBE " " ICON_FA_CARET_DOWN)) ImGui::OpenPopup("##view3d");
+        ImGui::SetItemTooltip("Turn the box to face a pair of axes");
+        if (ImGui::BeginPopup("##view3d")) {
+            for (int k = 0; k < VIEW_PRESETS; ++k) {
+                char lbl[96];
+                snprintf(lbl, sizeof(lbl), view_preset_lbl[k], x_lbl[x_mode]);
+                if (ImGui::MenuItem(lbl)) view.preset = k;
+            }
+            ImGui::Separator();
+            ImGui::MenuItem("Perspective", nullptr, &perspective);
+            ImGui::EndPopup();
+        }
         ImGui::SameLine();
-        ImGui::Checkbox("Shadows", &shadows);
+        const float bw = ImGui::CalcTextSize(ICON_FA_EXPAND).x + ImGui::CalcTextSize(ICON_FA_GEAR).x + ImGui::GetStyle().FramePadding.x * 4 + ImGui::GetStyle().ItemSpacing.x;
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + MD_MAX(0.0f, ImGui::GetContentRegionAvail().x - bw));
+        if (ImGui::Button(ICON_FA_EXPAND)) {
+            view_show_all();
+            view.preset = 0;
+        }
+        ImGui::SetItemTooltip("All of the map, at the first angle (or double-click off the box)");
         ImGui::SameLine();
-        ImGui::Checkbox("Perspective", &perspective);
-        ImGui::SameLine();
-        if (ImGui::Button("Reset view")) reset_view = true;
+        if (ImGui::Button(ICON_FA_GEAR)) ImGui::OpenPopup("##settings");
+        if (ImGui::BeginPopup("##settings")) {
+            ImGui::Checkbox("Shading", &shading);
+            ImGui::Checkbox("Shadows", &shadows);
+            ImGui::SetItemTooltip("The zones' shadows on the walls at the back");
+            ImGui::Checkbox("Perspective", &perspective);
+            ImGui::Separator();
+            ImGui::TextDisabled("Drag turns, the wheel zooms towards the pointer, right-drag pans, middle-drag zooms.\n"
+                                "Double-click off the box shows all of the map; on a wall, turns to face it.");
+            ImGui::TextDisabled("Points lighter: estimated energy. %d literature cases miss a value on these axes.", num_unplaced());
+            ImGui::EndPopup();
+        }
+        ImGui::PopStyleVar();
+    }
 
-        ImGui::SetNextItemWidth(130);
-        int mode = x_mode;
-        if (ImGui::Combo("X axis", &mode, x_lbl, XMode_Count) && mode != x_mode) {
-            set_x_mode(mode);
-            reset_limits = true;
+    char layer_stats_buf[96];
+    const char* layer_stats(const Layer& l) {
+        int n = 0;
+        for (int m : l.member) n += m >= 0;
+        if (l.split_by == Split_None) snprintf(layer_stats_buf, sizeof(layer_stats_buf), "%d points", n);
+        else snprintf(layer_stats_buf, sizeof(layer_stats_buf), "%d points \xC2\xB7 %d zones by %s", n, (int)l.zones.size(),
+                      l.split_by == Split_Software ? "software" : split_lbl[l.split_by]);
+        return layer_stats_buf;
+    }
+
+    // What the rows asked for, done once the list is drawn
+    struct Actions {
+        uint32_t remove = 0, duplicate = 0, up = 0, down = 0;
+    };
+
+    void draw_layer_row(Layer& l, Actions* act) {
+        ImGui::PushID((int)l.id);
+        const float line_h = ImGui::GetTextLineHeight();
+        const float row_h = line_h * 2.0f + 8.0f;
+        const ImVec2 row_min = ImGui::GetCursorScreenPos();
+        const float row_w = ImGui::GetContentRegionAvail().x;
+
+        ImGui::SetNextItemAllowOverlap();
+        if (ImGui::Selectable("##row", selected_layer == l.id, ImGuiSelectableFlags_AllowOverlap, ImVec2(row_w, row_h))) selected_layer = l.id;
+        if (ImGui::BeginPopupContextItem("##menu")) {
+            selected_layer = l.id;
+            if (ImGui::MenuItem(ICON_FA_ARROW_UP " Move up", nullptr, false, &l != &layers.front())) act->up = l.id;
+            if (ImGui::MenuItem(ICON_FA_ARROW_DOWN " Move down", nullptr, false, &l != &layers.back())) act->down = l.id;
+            if (ImGui::MenuItem(ICON_FA_COPY " Duplicate")) act->duplicate = l.id;
+            ImGui::Separator();
+            if (ImGui::MenuItem(ICON_FA_XMARK " Remove")) act->remove = l.id;
+            ImGui::EndPopup();
         }
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Atom-steps: atoms x configurations computed (1 for a single point, System Time / time step for MD).\n"
-                              "System Time: the time span of the system; static calculations sit at the low end.");
+
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        const float pad = 4.0f;
+        ImGui::SetCursorScreenPos(ImVec2(row_min.x + pad, row_min.y + (row_h - ImGui::GetFrameHeight()) * 0.5f));
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(2, ImGui::GetStyle().FramePadding.y));
+        if (ImGui::Button(l.visible ? ICON_FA_EYE "##vis" : ICON_FA_EYE_SLASH "##vis")) l.visible = !l.visible;
+        ImGui::PopStyleVar();
+        ImGui::PopStyleColor();
+        ImGui::SetItemTooltip(l.visible ? "Hide" : "Show");
+
+        // The swatch: the layer's colour, or its first zones' when split
+        const ImVec2 sw_min = ImVec2(row_min.x + pad + line_h + 8, row_min.y + (row_h - line_h) * 0.5f);
+        const ImVec2 sw_max = ImVec2(sw_min.x + line_h, sw_min.y + line_h);
+        const float sa = l.visible ? 1.0f : 0.35f;
+        const DensityMapSwatch kind = l.style == Style_Points ? DensityMapSwatch_Points : DensityMapSwatch_Contours;
+        if (l.split_by == Split_None || l.zones.empty()) {
+            density_map_swatch(dl, sw_min, sw_max, kind, l.color, l.style != Style_Points, ImPlotColormap_Deep, sa);
+        } else {
+            const int nz = MD_MIN(3, (int)l.zones.size());
+            const float w = (sw_max.x - sw_min.x) / nz;
+            for (int k = 0; k < nz; ++k) {
+                const ImVec4 c = l.zones[k].color;
+                dl->AddRectFilled(ImVec2(sw_min.x + k * w, sw_min.y), ImVec2(sw_min.x + (k + 1) * w, sw_max.y),
+                                  ImGui::ColorConvertFloat4ToU32(ImVec4(c.x, c.y, c.z, sa)), k == 0 ? 3.0f : 0.0f,
+                                  k == 0 ? ImDrawFlags_RoundCornersLeft : 0);
+            }
         }
-        ImGui::SameLine(0, 20);
-        ImGui::Checkbox("Reference points", &show_references);
-        if (ImGui::IsItemHovered()) {
-            ImGui::SetTooltip("Literature cases; lighter when the energy is estimated.\n%d cases miss a value on these axes and are not placed.", num_unplaced());
+
+        const ImVec2 text_min = ImVec2(sw_max.x + 6, row_min.y + 4);
+        const ImVec4 clip = ImVec4(text_min.x, row_min.y, row_min.x + row_w - pad, row_min.y + row_h);
+        dl->AddText(ImGui::GetFont(), ImGui::GetFontSize(), text_min, ImGui::GetColorU32(l.visible ? ImGuiCol_Text : ImGuiCol_TextDisabled), l.name, nullptr, 0.0f, &clip);
+        const ImU32 dim_col = selected_layer == l.id ? ImGui::GetColorU32(ImGuiCol_Text, 0.7f) : ImGui::GetColorU32(ImGuiCol_TextDisabled);
+        dl->AddText(ImGui::GetFont(), ImGui::GetFontSize() * 0.85f, ImVec2(text_min.x, text_min.y + line_h + 1), dim_col, layer_stats(l), nullptr, 0.0f, &clip);
+
+        ImGui::SetCursorScreenPos(ImVec2(row_min.x, row_min.y + row_h + 2));
+        ImGui::Dummy(ImVec2(0, 0));
+        ImGui::PopID();
+    }
+
+    void draw_add_menu() {
+        struct Preset { const char* name; int style, source, split; const char* tip; };
+        static const Preset presets[] = {
+            { "Points",             Style_Points, Source_All,        Split_None,     "Points, one colour" },
+            { "Zones by family",    Style_Volume, Source_Literature, Split_Family,   "The QM, ML, MM and QM/MM regions of the literature" },
+            { "Zones by software",  Style_Both,   Source_All,        Split_Software, "A zone per code, CPU and GPU apart; check the codes to show" },
+            { "Zones by hardware",  Style_Both,   Source_All,        Split_Hardware, "CPU, GPU and special or distributed hardware" },
+        };
+        for (const Preset& p : presets) {
+            if (ImGui::MenuItem(p.name)) {
+                static const int np = (int)MD_COUNTOF(software_palette);
+                add_layer(p.name, p.style, p.source, p.split, software_palette[(next_layer_id - 1) % np]);
+                // On top: the new layer's points over the others
+                std::rotate(layers.begin(), layers.end() - 1, layers.end());
+            }
+            ImGui::SetItemTooltip("%s", p.tip);
         }
+    }
+
+    void draw_inspector(Layer& l) {
+        bool changed = false;
+        prop::begin("compchemspace");
+        prop::row("name");
+        ImGui::InputText("##name", l.name, sizeof(l.name));
+        prop::row("style");
+        {
+            static const int values[Style_Count] = { Style_Points, Style_Volume, Style_Both };
+            static const char* const tips[Style_Count] = { "The points only", "The zones' volumes only",
+                                                           "Volumes and points; the points of zones not shown grey, as context" };
+            density_map_segmented("##style", style_lbl, values, Style_Count, &l.style, tips, true);
+        }
+        if (l.split_by == Split_None) {
+            prop::row("color");
+            if (prop::color("##color", &l.color.x)) {
+                for (Zone& z : l.zones) z.color = l.color;
+            }
+        }
+        if (l.volumes()) {
+            prop::row("opacity");
+            ImGui::SliderFloat("##opacity", &l.opacity, 0.05f, 1.0f, "%.2f");
+        }
+
+        if (prop::section("Filter")) {
+            prop::row("source");
+            changed |= ImGui::Combo("##source", &l.source, source_lbl, Source_Count);
+            prop::row("family");
+            {
+                const char* cur = l.family < 0 ? "Any" : family_colors[l.family].name;
+                if (ImGui::BeginCombo("##family", cur)) {
+                    if (ImGui::Selectable("Any", l.family < 0)) { l.family = -1; changed = true; }
+                    for (int i = 0; i < (int)MD_COUNTOF(family_colors); ++i) {
+                        if (ImGui::Selectable(family_colors[i].name, l.family == i)) { l.family = i; changed = true; }
+                    }
+                    ImGui::EndCombo();
+                }
+            }
+            prop::row("software");
+            if (ImGui::BeginCombo("##software", l.software.empty() ? "Any" : l.software.c_str())) {
+                if (ImGui::Selectable("Any", l.software.empty())) { l.software.clear(); changed = true; }
+                for (const std::string& n : software_names) {
+                    if (ImGui::Selectable(n.c_str(), l.software == n)) { l.software = n; changed = true; }
+                }
+                ImGui::EndCombo();
+            }
+            prop::row("task");
+            changed |= ImGui::Combo("##task", &l.task, task_lbl, Task_Count);
+            prop::row("hardware", "GPU: any GPU used, with CPUs or not");
+            changed |= ImGui::Combo("##hw", &l.hw, hw_lbl, Hw_Count);
+            prop::section_end();
+        }
+
+        if (l.points()) {
+            prop::row("radius", "What the spheres' radius shows, from the smallest to the largest of the points shown.\n"
+                                "Auto: the atoms, or the steps when X is the System Size.");
+            ImGui::Combo("##radius", &l.radius_by, radius_lbl, Radius_Count);
+        }
+        prop::row("split by", "One zone per family, code or hardware: a contour of its points each");
+        changed |= ImGui::Combo("##split", &l.split_by, split_lbl, Split_Count);
+
+        if (changed) {
+            l.dirty = true;
+            update_layer(l);
+            hovered = -1;
+        }
+
+        if (l.split_by != Split_None && prop::section("Zones")) {
+            prop::row("");
+            if (ImGui::SmallButton("All")) for (Zone& z : l.zones) z.show = true;
+            ImGui::SameLine();
+            if (ImGui::SmallButton("None")) for (Zone& z : l.zones) z.show = false;
+            if (l.style == Style_Both) {
+                ImGui::SameLine();
+                ImGui::Checkbox("others in grey", &l.others_grey);
+                ImGui::SetItemTooltip("The points of the zones not checked, in grey as context; else not drawn by this layer");
+            }
+            for (int i = 0; i < (int)l.zones.size(); ++i) {
+                Zone& z = l.zones[i];
+                ImGui::PushID(i);
+                prop::row("");
+                ImGui::ColorEdit3("##col", &z.color.x, ImGuiColorEditFlags_NoInputs);
+                ImGui::SameLine(0, 4);
+                ImGui::Checkbox(z.name.c_str(), &z.show);
+                ImGui::SameLine();
+                if (can_be_volume(l, z)) ImGui::TextDisabled("%d", z.num_points);
+                else ImGui::TextDisabled("%d, points only", z.num_points);
+                if (!can_be_volume(l, z)) ImGui::SetItemTooltip("A volume needs %d points", MIN_ZONE_POINTS);
+                ImGui::PopID();
+            }
+            prop::section_end();
+        }
+        prop::end();
+    }
+
+    void draw_sidebar() {
+        ImGui::AlignTextToFramePadding();
+        ImGui::TextDisabled("LAYERS");
         ImGui::SameLine();
-        ImGui::Checkbox("Own runs", &show_runs);
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + MD_MAX(0.0f, ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight()));
+        if (ImGui::Button(ICON_FA_PLUS "##add", ImVec2(ImGui::GetFrameHeight(), 0))) ImGui::OpenPopup("##add_menu");
+        ImGui::SetItemTooltip("Add a layer, on top");
+        if (ImGui::BeginPopup("##add_menu")) {
+            draw_add_menu();
+            ImGui::EndPopup();
+        }
+
+        Actions act;
+        for (Layer& l : layers) draw_layer_row(l, &act);
+        if (layers.empty()) ImGui::TextDisabled("No layers: add one with +");
+
+        auto index_of = [&](uint32_t id) {
+            for (int i = 0; i < (int)layers.size(); ++i) if (layers[i].id == id) return i;
+            return -1;
+        };
+        if (act.up)   { const int i = index_of(act.up);   std::swap(layers[i], layers[i - 1]); }
+        if (act.down) { const int i = index_of(act.down); std::swap(layers[i], layers[i + 1]); }
+        if (act.duplicate) {
+            const int i = index_of(act.duplicate);
+            Layer copy = layers[i];
+            copy.id = next_layer_id++;
+            copy.dirty = true;
+            for (Zone& z : copy.zones) for (bool& b : z.built) b = false;
+            layers.insert(layers.begin() + i, std::move(copy));
+            selected_layer = layers[i].id;
+        }
+        // Delete takes the selected layer away
+        if (!act.remove && ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows) && !ImGui::GetIO().WantTextInput && ImGui::IsKeyPressed(ImGuiKey_Delete)) {
+            act.remove = selected_layer;
+        }
+        if (act.remove) {
+            const int i = index_of(act.remove);
+            if (i >= 0) {
+                layers.erase(layers.begin() + i);
+                if (selected_layer == act.remove) selected_layer = layers.empty() ? 0 : layers[MD_MIN(i, (int)layers.size() - 1)].id;
+                hovered = -1;
+            }
+        }
+
+        if (Layer* l = find_layer(selected_layer)) {
+            ImGui::Spacing();
+            ImGui::Separator();
+            ImGui::Spacing();
+            draw_inspector(*l);
+        }
     }
 
     void draw_window() {
         if (!show_window) return;
         ImGui::SetNextWindowSize(ImVec2(900, 700), ImGuiCond_FirstUseEver);
-        if (ImGui::Begin("CompChem Space", &show_window)) {
-            draw_controls();
+        if (ImGui::Begin("CompChem Space", &show_window, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
+            for (Layer& l : layers) update_layer(l);
+            draw_toolbar();
+            if (show_sidebar) {
+                ImGui::BeginChild("##sidebar", ImVec2(320, 0), ImGuiChildFlags_ResizeX | ImGuiChildFlags_Borders);
+                draw_sidebar();
+                ImGui::EndChild();
+                ImGui::SameLine();
+            }
+            // The sidebar may have changed a layer
+            for (Layer& l : layers) update_layer(l);
+            resolve_points();
 
-            const ImPlot3DCond cond = reset_view ? ImPlot3DCond_Always : ImPlot3DCond_Once;
-            const ImPlot3DCond lim_cond = reset_view || reset_limits ? ImPlot3DCond_Always : ImPlot3DCond_Once;
+            // Turning is ImPlot3D's (plot_input.h); zooming, panning and fitting are ours, and there is no menu. A
+            // double-click on a wall turns to face it (ImPlot3D); off the box it is ours: all of the map.
+            ImPlot3DInputMap& input_map = ImPlot3D::GetInputMap();
+            const ImPlot3DInputMap saved_map = input_map;
+            input_map.Pan = -1;
+            input_map.Fit = -1;
+            input_map.Menu = -1;
+            if (!view.over_box) input_map.ResetRotation = -1;
+            ImPlot3DFlags flags = ImPlot3DFlags_NoLegend | ImPlot3DFlags_NoMouseText | ImPlot3DFlags_NoMenus | ImPlot3DFlags_NoPan | ImPlot3DFlags_NoZoom;
+            if (ImGui::GetIO().KeyMods != ImGuiMod_None || view.panning || view.dollying) flags |= ImPlot3DFlags_NoRotate;
             // Opaque, as the Shapespace's: the viewport does not show through
             ImPlot3D::PushStyleColor(ImPlot3DCol_PlotBg, ImVec4(0.11f, 0.11f, 0.12f, 1.0f));
             ImPlot3D::PushStyleColor(ImPlot3DCol_FrameBg, ImVec4(0.11f, 0.11f, 0.12f, 1.0f));
             ImPlot3D::PushStyleVar(ImPlot3DStyleVar_Perspective, perspective ? PERSPECTIVE_FOV : 0.0f);
-            if (ImPlot3D::BeginPlot("##CompChemSpace", ImVec2(-1, -1), ImPlot3DFlags_NoLegend | ImPlot3DFlags_NoMouseText)) {
+            ImPlot3D::PushStyleVar(ImPlot3DStyleVar_ViewScaleFactor, view.scale);
+            if (ImPlot3D::BeginPlot("##CompChemSpace", ImVec2(-1, -1), flags)) {
                 ImPlot3D::SetupAxes(x_lbl[x_mode], axis_lbl[1], axis_lbl[2]);
-                ImPlot3D::SetupAxesLimits(x_min[x_mode], x_max[x_mode], axis_min[1], axis_max[1], axis_min[2], axis_max[2], lim_cond);
+                ImPlot3D::SetupAxesLimits(view.lo[0], view.hi[0], view.lo[1], view.hi[1], view.lo[2], view.hi[2], ImPlot3DCond_Always);
                 for (int a = 0; a < Axis_Count; ++a) {
                     const Ticks& t = a == Axis_X ? x_ticks[x_mode] : ticks[a];
                     ImPlot3D::SetupAxisTicks((ImAxis3D)a, t.values.data(), (int)t.values.size(), t.ptrs.data());
                 }
                 ImPlot3D::SetupBoxScale(1.4, 1.0, 1.0);
-                ImPlot3D::SetupBoxRotation(20.0, -40.0, reset_view, cond);
-                reset_view = false;
-                reset_limits = false;
+                ImPlot3D::SetupBoxInitialRotation(view_preset_el[0], view_preset_az[0]);
+                if (view.preset >= 0) {
+                    ImPlot3D::SetupBoxRotation(view_preset_el[view.preset], view_preset_az[view.preset], true, ImPlot3DCond_Always);
+                    view.preset = -1;
+                } else {
+                    ImPlot3D::SetupBoxRotation(view_preset_el[0], view_preset_az[0], false, ImPlot3DCond_Once);
+                }
 
                 // Ends the setup: the rotation and the ranges are those of this frame
                 ImPlot3D::GetPlotRectPos();
                 const ImPlot3DPlot& plot = *ImPlot3D::GetCurrentPlot();
-                if (shadows) {
-                    for (int i = 0; i < NUM_REGIONS; ++i) {
-                        if (regions[i].show) draw_shadows(plot, regions[i]);
+                for (int pass = 0; pass < 2; ++pass) {
+                    if (pass == 0 && !shadows) continue;
+                    for (Layer& l : layers) {
+                        if (!l.visible || !l.volumes()) continue;
+                        for (int i = 0; i < (int)l.zones.size(); ++i) {
+                            if (!l.zones[i].show || !can_be_volume(l, l.zones[i])) continue;
+                            const Contour& ct = contour(l, i);
+                            if (pass == 0) draw_shadows(plot, l, l.zones[i], ct);
+                            else draw_region(plot, l, l.zones[i], ct);
+                        }
                     }
                 }
-                for (int i = 0; i < NUM_REGIONS; ++i) {
-                    if (regions[i].show) draw_region(plot, regions[i]);
-                }
                 find_hovered(plot);
+                view_input(plot);
                 draw_points(plot);
-                if (hovered >= 0) draw_card(points[hovered]);
+                draw_radius_legend(plot);
+                if (hovered >= 0) draw_card(hovered);
                 ImPlot3D::EndPlot();
             }
-            ImPlot3D::PopStyleVar();
+            ImPlot3D::PopStyleVar(2);
             ImPlot3D::PopStyleColor(2);
+            input_map = saved_map;
         }
         ImGui::End();
     }
