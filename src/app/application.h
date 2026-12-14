@@ -15,6 +15,7 @@ struct Context {
         unsigned int width, height;
         float scale_factor;
         bool vsync;
+        int max_fps;
         bool should_close;
         void* ptr;
     } window;

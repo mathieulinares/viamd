@@ -59,6 +59,13 @@ option(VIAMD_CREATE_MACOSX_BUNDLE "Build a macosx bundle instead of just an exec
 option(VIAMD_LINK_STDLIB_STATIC "Link against stdlib statically" ON)
 option(VIAMD_ENABLE_QM "Enable the Quantum Chemistry module" OFF)
 option(VIAMD_UNITTEST "Enable viamd unittests" ON)
+set(KCSC_IMPACT_DEFAULT "")
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../research/kcsc_research/calculation_tracking.py")
+    get_filename_component(KCSC_IMPACT_DEFAULT
+        "${CMAKE_CURRENT_SOURCE_DIR}/../research/calculation-impact" ABSOLUTE)
+endif()
+set(VIAMD_KCSC_IMPACT_DIR "${KCSC_IMPACT_DEFAULT}" CACHE PATH
+    "Live KCSC calculation ledger directory; empty uses bundled own runs")
 
 # Renamed from VIAMD_ENABLE_VELOXCHEM when the module stopped being VeloxChem specific. The old
 # name still works so that an existing build directory, script or CI job does not silently produce
@@ -91,6 +98,16 @@ find_package(OpenGL REQUIRED)
 enable_testing()
 
 add_subdirectory(ext/mdlib)
+option(VIAMD_BUILD_SYSTEM_INFO "Build the read-only molecular inventory tools" OFF)
+if (VIAMD_BUILD_SYSTEM_INFO)
+    add_executable(viamd_system_info tools/system_info.c)
+    target_link_libraries(viamd_system_info PRIVATE mdlib)
+    add_executable(viamd_workspace_info tools/workspace_info.cpp src/file_list.cpp
+                   src/serialization_utils.cpp src/loader.cpp src/task_system.cpp)
+    target_compile_features(viamd_workspace_info PRIVATE cxx_std_20)
+    target_include_directories(viamd_workspace_info PRIVATE src)
+    target_link_libraries(viamd_workspace_info PRIVATE mdlib enkiTS)
+endif()
 add_subdirectory(ext/glfw)
 add_subdirectory(ext/imgui)
 
@@ -446,6 +463,7 @@ target_compile_definitions(viamd PRIVATE
     ${VIAMD_DEFINES}
     VIAMD_NUM_WORKER_THREADS=${VIAMD_NUM_WORKER_THREADS}
     VIAMD_IMGUI_ENABLE_VIEWPORTS=$<BOOL:${VIAMD_IMGUI_ENABLE_VIEWPORTS}>
+    VIAMD_KCSC_IMPACT_DIR="${VIAMD_KCSC_IMPACT_DIR}"
     ${MD_DEFINES}
 )
 
@@ -496,7 +514,7 @@ endif()
 # itself (md_vlx.c), not only viamd. mdlib leaves the copy to us when embedded, so its tests and
 # benchmarks wait for this one too.
 if (TARGET viamd_copy_basis)
-    foreach(_exe viamd_test md_unittest md_benchmark)
+    foreach(_exe viamd_test md_unittest md_benchmark viamd_system_info)
         if (TARGET ${_exe})
             add_dependencies(${_exe} viamd_copy_basis)
         endif()

@@ -378,6 +378,7 @@ bool initialize(Context* ctx, size_t width, size_t height, md_str_t title) {
     data.internal_ctx.window.width = (int)width;
     data.internal_ctx.window.height = (int)height;
     data.internal_ctx.window.vsync = true;
+    data.internal_ctx.window.max_fps = 60;
 
     
     int w, h;
@@ -481,6 +482,7 @@ void update(Context* ctx) {
         data.internal_ctx.window.vsync = ctx->window.vsync;
         glfwSwapInterval((int)ctx->window.vsync);
     }
+    data.internal_ctx.window.max_fps = ctx->window.max_fps;
 
     if (ctx->file_drop.callback != data.internal_ctx.file_drop.callback) {
         data.internal_ctx.file_drop.callback = ctx->file_drop.callback;

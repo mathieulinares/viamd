@@ -21,6 +21,7 @@
 #include <core/md_arena_allocator.h>
 
 #include <resource_path.h>
+#include "compchemspace_core.h"
 #include <viamd_event.h>
 #include <window_menu.h>
 #include <viamd.h>
@@ -39,10 +40,14 @@
 #include <climits>
 #include <cstdint>
 #include <initializer_list>
+#include <set>
 #include <vector>
 #include <string>
 #include <cmath>
 #include <cstdio>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
 
 namespace {
 
@@ -74,6 +79,8 @@ static float lim_max(int a, int mode) { return a == Axis_X ? x_max[mode] : axis_
 static const char* REFERENCES_FILE = "data/compchemspace/references.json";
 // Own runs, same format: drawn as points, and in the regions of their family (all QM) as the literature
 static const char* RUNS_FILE = "data/compchemspace/runs.json";
+// Benchmark runs (the Arrhenius CompChemScale batch), same format plus a "benchmark" object; the energy is estimated
+static const char* BENCHMARKS_FILE = "data/compchemspace/benchmarks.json";
 
 // The contour of a region, in the map normalized to [0, 1] along each axis: Gaussians of width CONTOUR_SIGMA around
 // its points, cut at CONTOUR_ISO. A lone point is wrapped in a sphere of radius sigma * sqrt(2 ln(1 / iso)).
@@ -111,7 +118,7 @@ static const char* task_lbl[Task_Count] = { "All tasks", "SCF / energy", "Gradie
                                             "Correlated wavefunction", "Dynamics / sampling", "ML training / data", "Other" };
 
 enum HwClass { Hw_All, Hw_CPU, Hw_GPU, Hw_Other, Hw_Count };
-static const char* hw_lbl[Hw_Count] = { "All hardware", "CPU", "GPU", "Special / distributed" };
+static const char* hw_lbl[Hw_Count] = { "All hardware", "CPU", "GPU", "Unknown / other" };
 
 static bool contains_any(const std::string& s, std::initializer_list<const char*> keys) {
     for (const char* k : keys) {
@@ -133,7 +140,7 @@ static int classify_task(const std::string& t) {
 
 // GPU when any is used, with CPUs or not
 static int classify_hardware(const std::string& h) {
-    if (h.empty() || contains_any(h, { "Anton", "volunteer", "Cloud", "unknown" })) return Hw_Other;
+    if (h.empty() || contains_any(h, { "Anton", "volunteer", "Cloud", "unknown", "usage not recorded" })) return Hw_Other;
     if (contains_any(h, { "GPU", "A100", "H100", "V100", "B200", "MI250", "V620", "RTX", "GTX", "A6000" })) return Hw_GPU;
     return Hw_CPU;
 }
@@ -187,6 +194,7 @@ static const struct { const char* name; ImVec4 color; } family_colors[] = {
 struct Point {
     std::string family_name, task, method, system, software, hardware, energy_src, assumption, steps_note, citation, link;
     std::string software_name;      // Its software zone's name
+    std::string id, execution_status, scope;
     int64_t atoms = -1;
     double steps = -1.0;
     int task_class = Task_Other;
@@ -198,6 +206,9 @@ struct Point {
     bool xplaced[XMode_Count] = {};
     bool yz_placed = false;
     bool literature = true;
+    bool benchmark = false;         // Neither literature nor an own run: a benchmark batch, with estimated energy
+    int cores = -1;                 // Of a benchmark
+    std::string slurm_job;          // Of a benchmark
     bool campaign = false;
     bool placed(int mode) const { return xplaced[mode] && yz_placed; }
 };
@@ -336,8 +347,8 @@ static double seg_dist2(const double p[3], const double a[3], const double b[3],
 // zones, each a contour of its points, shown or not in the layer's legend. A point in several layers is drawn once,
 // in the colour of the topmost.
 
-enum Source { Source_All, Source_Literature, Source_Runs, Source_Count };
-static const char* source_lbl[Source_Count] = { "Literature and own runs", "Literature", "Own runs" };
+// The sources of a layer, as bits: literature, own runs and benchmarks, each shown or not
+enum Source { Source_Literature = 1, Source_Runs = 2, Source_Benchmarks = 4, Source_All = Source_Literature | Source_Runs };
 
 enum SplitBy { Split_None, Split_Family, Split_Software, Split_Hardware, Split_Count };
 static const char* split_lbl[Split_Count] = { "Nothing", "Family", "Software (CPU / GPU)", "Hardware" };
@@ -363,6 +374,7 @@ struct Layer {
     int style = Style_Points;
     // Filter
     int source = Source_All;
+    std::set<std::string> bench_off;    // The benchmark cells (code and task) left out, see bench_cell
     int family = -1;                    // Index in family_colors; -1 for any
     std::string software;               // Empty for any
     int task = Task_All;
@@ -410,6 +422,11 @@ struct CompChemSpace : viamd::EventHandler {
     Ticks ticks[Axis_Count];
 
     std::vector<Point> points;
+    std::string live_file, live_error;
+    bool live_loaded = false;
+    std::filesystem::file_time_type live_stamp{};
+    uintmax_t live_size = 0;
+    std::chrono::steady_clock::time_point next_refresh{};
     int hovered = -1;
     // Per point, this frame: drawn or not, its colour and whether it is only context (a zone not shown)
     std::vector<ImVec4> point_col;
@@ -439,6 +456,10 @@ struct CompChemSpace : viamd::EventHandler {
                 init();
                 break;
             case viamd::EventType_ViamdFrameTick:
+                if (!live_file.empty() && std::chrono::steady_clock::now() >= next_refresh) {
+                    refresh_runs();
+                    next_refresh = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                }
                 draw_window();
                 break;
             case viamd::EventType_ViamdWindowMenuRequest:
@@ -452,7 +473,21 @@ struct CompChemSpace : viamd::EventHandler {
 
     void init() {
         load_cases(REFERENCES_FILE, true);
-        load_cases(RUNS_FILE, false);
+        load_cases(BENCHMARKS_FILE, false, false, true);
+        const char* configured = std::getenv("KCSC_IMPACT_DIR");
+        const std::string directory = configured ? configured : VIAMD_KCSC_IMPACT_DIR;
+        if (configured || !directory.empty()) {
+            if (directory.empty() || !std::filesystem::path(directory).is_absolute()) {
+                live_error = "KCSC_IMPACT_DIR must be an absolute, nonempty directory; bundled runs are not substituted.";
+                MD_LOG_ERROR("%s", live_error.c_str());
+            } else {
+                live_file = (std::filesystem::path(directory) / "runs.json").string();
+                refresh_runs();
+                x_mode = XMode_SystemSize;
+            }
+        } else {
+            load_cases(RUNS_FILE, false);
+        }
         init_software_names();
         add_default_layers();
         set_x_mode(x_mode);
@@ -527,7 +562,7 @@ struct CompChemSpace : viamd::EventHandler {
             for (auto& f : c.fams) if (f.second > best) { best = f.second; c.fam = f.first; }
         }
         std::stable_sort(n.begin(), n.end(), [](const Code& a, const Code& b) {
-            if ((a.name == "VLX") != (b.name == "VLX")) return a.name == "VLX";
+            if ((a.name.rfind("VLX", 0) == 0) != (b.name.rfind("VLX", 0) == 0)) return a.name.rfind("VLX", 0) == 0;
             const int fa = family_rank(a.fam), fb = family_rank(b.fam);
             if (fa != fb) return fa < fb;
             return a.count > b.count;
@@ -539,7 +574,10 @@ struct CompChemSpace : viamd::EventHandler {
         for (const Code& c : n) {
             software_names.push_back(c.name);
             software_family.push_back(c.fam);
-            software_color.push_back(c.name == "VLX" ? VLX_COLOR : software_palette[pal++ % (int)MD_COUNTOF(software_palette)]);
+            // VeloxChem's variants (the benchmarks' two installations) are shades of its green
+            software_color.push_back(c.name == "VLX" || c.name == "VLX direct" ? VLX_COLOR
+                                     : c.name.rfind("VLX", 0) == 0 ? ImVec4(0.45f, 0.85f, 0.72f, 1.0f)
+                                     : software_palette[pal++ % (int)MD_COUNTOF(software_palette)]);
         }
     }
 
@@ -569,7 +607,8 @@ struct CompChemSpace : viamd::EventHandler {
 
     // Own runs over the software zones over the family regions; the software zones hidden at first
     void add_default_layers() {
-        add_layer("Own runs", Style_Points, Source_Runs, Split_None, VLX_COLOR);
+        add_layer("Own runs", Style_Points, Source_Runs, Split_Family, VLX_COLOR);
+        add_layer("Benchmarks", Style_Both, Source_Benchmarks, Split_Software, VLX_COLOR);
         add_layer("Software", Style_Both, Source_All, Split_Software, VLX_COLOR).visible = false;
         add_layer("Regions", Style_Volume, Source_All, Split_Family, VLX_COLOR);
         add_layer("Reference points", Style_Points, Source_Literature, Split_Family, VLX_COLOR);
@@ -581,9 +620,12 @@ struct CompChemSpace : viamd::EventHandler {
         return nullptr;
     }
 
+    // A benchmark's cell in the grid of the filter: its code and the class of its task
+    static std::string bench_cell(const Point& p) { return p.software_name + "|" + std::to_string(p.task_class); }
+
     bool passes_filter(const Layer& l, const Point& p) const {
-        if (l.source == Source_Literature && !p.literature) return false;
-        if (l.source == Source_Runs && p.literature) return false;
+        if (!(l.source & (p.benchmark ? Source_Benchmarks : p.literature ? Source_Literature : Source_Runs))) return false;
+        if (p.benchmark && l.bench_off.count(bench_cell(p))) return false;
         if (l.family >= 0 && p.family_name != family_colors[l.family].name) return false;
         if (!l.software.empty() && p.software_name != l.software) return false;
         return (l.task == Task_All || p.task_class == l.task) && (l.hw == Hw_All || p.hw_class == l.hw);
@@ -650,7 +692,8 @@ struct CompChemSpace : viamd::EventHandler {
             z.name = k;
             z.color = zone_color(l, k, l.split_by == Split_Hardware ? pal++ : 0);
             // The codes you would compare against shown at first
-            z.show = l.split_by != Split_Software || k == "VLX" || k == "VLX-GPU" || k == "ORCA" || k == "GPU4PySCF";
+            z.show = l.split_by != Split_Software || k == "VLX" || k == "VLX-GPU" || k == "ORCA" || k == "GPU4PySCF"
+                     || k.rfind("VLX ", 0) == 0 || k.rfind("Gaussian", 0) == 0;
             for (const Zone& o : old) {
                 if (o.name == k) { z.color = o.color; z.show = o.show; }
             }
@@ -1004,10 +1047,11 @@ struct CompChemSpace : viamd::EventHandler {
 
     // Reads the cases of a file into points. Literature cases (references.json) also define the regions
     // (build_contour); other files (own runs) are points only.
-    bool load_cases(const char* file, bool literature) {
+    bool load_cases(const char* file, bool literature, bool external = false, bool benchmark = false) {
         md_allocator_i* temp = md_arena_allocator_create(md_get_heap_allocator(), MD_MEGABYTES(1));
         md_str_writer_t sb = md_str_writer_create(temp);
-        const md_str_t path = viamd::resource_path(&sb, md_str_from_cstr(file));
+        const md_str_t path = external ? md_str_from_cstr(file)
+                                      : viamd::resource_path(&sb, md_str_from_cstr(file));
         const md_str_t text = md_str_empty(path) ? md_str_t{} : md_load_textfile(path, temp);
         md_json_t* doc = text.len ? md_json_parse(text, temp, nullptr) : nullptr;
         if (!doc) {
@@ -1016,16 +1060,19 @@ struct CompChemSpace : viamd::EventHandler {
             return false;
         }
         const md_json_val_t root = md_json_root(doc);
+        if (external && !compchemspace_validate_runs(root, live_error)) {
+            md_arena_allocator_destroy(temp);
+            return false;
+        }
 
-        auto str = [](md_json_val_t v) {
-            char buf[1024];
-            md_json_string_copy(buf, sizeof(buf), v);
-            return std::string(buf);
+        auto str = [temp](md_json_val_t v) {
+            const md_str_t value = md_json_string(v, temp);
+            return std::string(value.ptr ? value.ptr : "", value.len);
         };
         // null or absent: not available (-1)
         auto num = [](md_json_val_t v) {
             double x;
-            return md_json_f64(&x, v) && x >= 0.0 ? x : -1.0;
+            return md_json_f64(&x, v) && std::isfinite(x) && x >= 0.0 ? x : -1.0;
         };
 
         // Reference id -> citation and link
@@ -1039,9 +1086,14 @@ struct CompChemSpace : viamd::EventHandler {
         }
 
         const md_json_val_t cases = md_json_get(root, MD_STR_LIT("cases"));
+        std::vector<Point> incoming;
         for (md_json_val_t c = md_json_first(cases); md_json_valid(c); c = md_json_next(c)) {
             Point pt;
+            pt.id = str(md_json_get(c, MD_STR_LIT("id")));
+            pt.execution_status = str(md_json_get(c, MD_STR_LIT("execution_status")));
+            pt.scope = str(md_json_get(c, MD_STR_LIT("scope")));
             pt.literature   = literature;
+            pt.benchmark    = benchmark;
             pt.family_name  = str(md_json_get(c, MD_STR_LIT("family")));
             pt.task         = str(md_json_get(c, MD_STR_LIT("task")));
             pt.method       = str(md_json_get(c, MD_STR_LIT("method")));
@@ -1052,14 +1104,22 @@ struct CompChemSpace : viamd::EventHandler {
             pt.assumption   = str(md_json_get(c, MD_STR_LIT("assumption")));
             pt.steps_note   = str(md_json_get(c, MD_STR_LIT("steps_note")));
             pt.campaign     = md_json_string_eq(md_json_get(c, MD_STR_LIT("scope")), MD_STR_LIT("campaign"));
-            const double atoms = num(md_json_get(c, MD_STR_LIT("atoms")));
-            pt.atoms = atoms > 0.0 ? (int64_t)atoms : -1;
+            int64_t atoms;
+            pt.atoms = md_json_i64(&atoms, md_json_get(c, MD_STR_LIT("atoms"))) && atoms > 0 ? atoms : -1;
             pt.steps = num(md_json_get(c, MD_STR_LIT("steps")));
             const std::string ref = str(md_json_get(c, MD_STR_LIT("ref")));
             for (size_t k = 0; k < ref_id.size(); ++k) {
                 if (ref_id[k] == ref) { pt.citation = ref_cite[k]; pt.link = ref_link[k]; }
             }
             pt.software_name = software_group(pt.software);
+            if (benchmark) {
+                const md_json_val_t b = md_json_get(c, MD_STR_LIT("benchmark"));
+                const std::string variant = str(md_json_get(b, MD_STR_LIT("software_variant")));
+                if (!variant.empty()) pt.software_name = variant;   // The installations of one code are zones of their own
+                int64_t cores;
+                pt.cores = md_json_i64(&cores, md_json_get(b, MD_STR_LIT("cores"))) && cores > 0 ? (int)cores : -1;
+                pt.slurm_job = str(md_json_get(b, MD_STR_LIT("slurm_job")));
+            }
             pt.task_class = classify_task(pt.task);
             pt.hw_class = classify_hardware(pt.hardware);
 
@@ -1079,10 +1139,83 @@ struct CompChemSpace : viamd::EventHandler {
                 if (pt.value[a] > 0.0) pt.pos[a] = std::log10(pt.value[a]);
                 else pt.yz_placed = false;
             }
-            points.push_back(pt);
+            incoming.push_back(std::move(pt));
         }
+        points.insert(points.end(), std::make_move_iterator(incoming.begin()), std::make_move_iterator(incoming.end()));
         md_arena_allocator_destroy(temp);
         return true;
+    }
+
+    void refresh_runs() {
+        std::error_code error;
+        const auto stamp = std::filesystem::last_write_time(live_file, error);
+        const uintmax_t size = error ? 0 : std::filesystem::file_size(live_file, error);
+        if (error || size > 64 * 1024 * 1024) {
+            const std::string message = error ? "Live ledger unavailable: " + error.message()
+                                             : "Live ledger exceeds the 64 MiB refresh limit";
+            if (live_error != message) MD_LOG_ERROR("CompChem Space: %s (%s)", message.c_str(), live_file.c_str());
+            live_error = message;
+            return;
+        }
+        if (live_loaded && live_error.empty() && stamp == live_stamp && size == live_size) return;
+        std::vector<Point> previous = std::move(points);
+        for (const Point& point : previous) if (point.literature || point.benchmark) points.push_back(point);
+        const std::string prior_error = live_error;
+        live_error.clear();
+        if (!load_cases(live_file.c_str(), false, true)) {
+            points = std::move(previous);
+            if (live_error.empty()) live_error = "Live ledger JSON could not be read or parsed";
+            if (live_error != prior_error) MD_LOG_ERROR("CompChem Space: %s (%s)", live_error.c_str(), live_file.c_str());
+            return;
+        }
+        live_loaded = true;
+        live_stamp = stamp;
+        live_size = size;
+        init_software_names();
+        set_x_mode(x_mode);
+        for (Layer& layer : layers) layer.dirty = true;
+        const size_t own_count = std::count_if(points.begin(), points.end(), [](const Point& point) { return !point.literature && !point.benchmark; });
+        MD_LOG_INFO("CompChem Space: refreshed live calculation ledger '%s' (%zu calculation attempts)",
+                    live_file.c_str(), own_count);
+    }
+
+    void draw_live_status() {
+        if (!live_file.empty()) ImGui::TextWrapped("Live calculation ledger: %s", live_file.c_str());
+        if (!live_error.empty()) {
+            ImGui::TextColored(ImVec4(1, 0.35f, 0.3f, 1), "%s", live_loaded ? "LIVE DATA ERROR - showing last valid snapshot" : "LIVE DATA ERROR");
+            ImGui::TextWrapped("%s", live_error.c_str());
+        }
+        int missing = 0;
+        for (const Point& point : points) missing += !point.literature && !point.benchmark && !point.placed(x_mode);
+        char label[96];
+        snprintf(label, sizeof(label), "Unplaced own calculation attempts: %d", missing);
+        if (ImGui::Button(label)) ImGui::OpenPopup("##unplaced-runs");
+        if (ImGui::BeginPopup("##unplaced-runs")) {
+            ImGui::TextDisabled("Missing dimensions do not remove calculations. Execution is not scientific validation.");
+            ImGui::BeginChild("##attempts", ImVec2(650, 300));
+            for (size_t i = 0; i < points.size(); ++i) {
+                const Point& point = points[i];
+                if (point.literature || point.benchmark || point.placed(x_mode)) continue;
+                ImGui::PushID((int)i);
+                if (ImGui::TreeNode("##attempt", "%s | %s", point.task.c_str(),
+                                   point.execution_status.empty() ? "historical status not recorded" : point.execution_status.c_str())) {
+                    ImGui::TextWrapped("Attempt: %s", point.id.c_str());
+                    ImGui::TextWrapped("%s | %s", point.system.c_str(), point.software.c_str());
+                    ImGui::Text("Recorded scope: %s", point.scope.empty() ? "not recorded" : point.scope.c_str());
+                    ImGui::Text("Missing/invalid dimensions: %s%s%s",
+                        point.xplaced[x_mode] ? "" : x_lbl[x_mode],
+                        point.value[Axis_ExecutionTime] > 0 ? "" : " execution time",
+                        point.value[Axis_Energy] > 0 ? "" : " selected energy");
+                    ImGui::TextWrapped("%s", point.assumption.c_str());
+                    ImGui::TextWrapped("%s", point.citation.c_str());
+                    ImGui::TextWrapped("%s", point.link.c_str());
+                    ImGui::TreePop();
+                }
+                ImGui::PopID();
+            }
+            ImGui::EndChild();
+            ImGui::EndPopup();
+        }
     }
 
     int num_unplaced() const {
@@ -1116,7 +1249,7 @@ struct CompChemSpace : viamd::EventHandler {
             const ImVec4 c = point_col[k];
             // Estimated energies are lighter: what is measured stands out
             const bool measured = p.energy_src == "measured" || p.energy_src == "derived";
-            const float alpha = point_dim[k] ? 0.35f : (measured || !p.literature ? 1.0f : 0.8f);
+            const float alpha = point_dim[k] ? 0.35f : (measured || (!p.literature && !p.benchmark) ? 1.0f : 0.8f);
             for (size_t j = 0; j < ni; ++j) {
                 const unsigned v = point_sphere_idx[j];
                 pidx.push_back(base + v);
@@ -1167,7 +1300,7 @@ struct CompChemSpace : viamd::EventHandler {
         const Point& p = points[k];
         const int b = point_radius_by[k];
         double v;
-        if (b == Radius_Fixed || !radius_used[b] || !radius_value(p, b, &v)) return p.literature ? 0.022 : 0.03;
+        if (b == Radius_Fixed || !radius_used[b] || !radius_value(p, b, &v)) return p.benchmark ? 0.018 : p.literature ? 0.022 : 0.03;
         return radius_of(b, v);
     }
 
@@ -1348,8 +1481,11 @@ struct CompChemSpace : viamd::EventHandler {
         const ImVec4 c = point_dim[k] ? ImVec4(1, 1, 1, 1) : point_col[k];
         ImGui::TextColored(c, "%s", p.family_name.c_str());
         ImGui::SameLine();
-        ImGui::TextDisabled(p.literature ? (p.campaign ? "literature, campaign" : "literature") : "own run");
+        if (p.benchmark) ImGui::TextDisabled("benchmark, %d cores", p.cores);
+        else ImGui::TextDisabled(p.literature ? (p.campaign ? "literature, campaign" : "literature") : "own run");
         ImGui::TextUnformatted(p.task.c_str());
+        if (!p.execution_status.empty()) ImGui::Text("Execution: %s", p.execution_status.c_str());
+        if (!p.id.empty()) ImGui::TextWrapped("Attempt: %s", p.id.c_str());
         ImGui::Separator();
 
         char buf[64];
@@ -1366,6 +1502,7 @@ struct CompChemSpace : viamd::EventHandler {
         if (p.atoms > 0) { snprintf(buf, sizeof(buf), "~%.0f \xC3\x85 (guessed from the atoms)", estimated_size(p)); row("Size", buf); }
         row("Software", p.software);
         row("Hardware", p.hardware);
+        row("Recorded scope", p.scope);
         ImGui::Separator();
         std::string steps = fmt_count(p.steps);
         if (!p.steps_note.empty()) steps += "  (" + p.steps_note + ")";
@@ -1440,7 +1577,8 @@ struct CompChemSpace : viamd::EventHandler {
             ImGui::Separator();
             ImGui::TextDisabled("Drag turns, the wheel zooms towards the pointer, right-drag pans, middle-drag zooms.\n"
                                 "Double-click off the box shows all of the map; on a wall, turns to face it.");
-            ImGui::TextDisabled("Points lighter: estimated energy. %d literature cases miss a value on these axes.", num_unplaced());
+            ImGui::TextDisabled("Points lighter: estimated energy (all the benchmarks: cores x time x watts per core). "
+                                "%d literature cases miss a value on these axes.", num_unplaced());
             ImGui::EndPopup();
         }
         ImGui::PopStyleVar();
@@ -1526,6 +1664,7 @@ struct CompChemSpace : viamd::EventHandler {
             { "Zones by family",    Style_Volume, Source_Literature, Split_Family,   "The QM, ML, MM and QM/MM regions of the literature" },
             { "Zones by software",  Style_Both,   Source_All,        Split_Software, "A zone per code, CPU and GPU apart; check the codes to show" },
             { "Zones by hardware",  Style_Both,   Source_All,        Split_Hardware, "CPU, GPU and special or distributed hardware" },
+            { "Benchmarks",         Style_Both,   Source_Benchmarks, Split_Software, "The benchmark batches, a zone per code and installation" },
         };
         for (const Preset& p : presets) {
             if (ImGui::MenuItem(p.name)) {
@@ -1536,6 +1675,57 @@ struct CompChemSpace : viamd::EventHandler {
             }
             ImGui::SetItemTooltip("%s", p.tip);
         }
+    }
+
+    // The benchmarks' grid, code by task, one checkbox per cell with its number of calculations; a cell unchecked is left
+    // out of the layer. True when changed.
+    bool draw_benchmark_grid(Layer& l) {
+        std::vector<std::string> codes;
+        std::vector<int> tasks;
+        std::vector<std::pair<std::string, int>> count;
+        for (const Point& p : points) {
+            if (!p.benchmark) continue;
+            if (std::find(codes.begin(), codes.end(), p.software_name) == codes.end()) codes.push_back(p.software_name);
+            if (std::find(tasks.begin(), tasks.end(), p.task_class) == tasks.end()) tasks.push_back(p.task_class);
+            const std::string cell = bench_cell(p);
+            auto it = std::find_if(count.begin(), count.end(), [&](const auto& c) { return c.first == cell; });
+            if (it == count.end()) count.push_back({ cell, 1 });
+            else it->second += 1;
+        }
+        std::sort(codes.begin(), codes.end(), [&](const std::string& a, const std::string& b) { return software_index(a) < software_index(b); });
+        std::sort(tasks.begin(), tasks.end());
+        if (codes.empty()) return false;
+        bool changed = false;
+        prop::row("benchmarks", "Code by task; the number of calculations of each. A cell unchecked is left out.");
+        if (ImGui::BeginTable("##benchmark-grid", 1 + (int)tasks.size(), ImGuiTableFlags_SizingFixedFit)) {
+            ImGui::TableNextRow();
+            for (size_t t = 0; t < tasks.size(); ++t) {
+                ImGui::TableSetColumnIndex(1 + (int)t);
+                ImGui::TextDisabled("%s", task_lbl[tasks[t]]);
+            }
+            for (const std::string& code : codes) {
+                ImGui::TableNextRow();
+                ImGui::TableSetColumnIndex(0);
+                ImGui::TextUnformatted(code.c_str());
+                for (size_t t = 0; t < tasks.size(); ++t) {
+                    const std::string cell = code + "|" + std::to_string(tasks[t]);
+                    auto it = std::find_if(count.begin(), count.end(), [&](const auto& c) { return c.first == cell; });
+                    ImGui::TableSetColumnIndex(1 + (int)t);
+                    if (it == count.end()) { ImGui::TextDisabled("-"); continue; }
+                    ImGui::PushID(cell.c_str());
+                    bool on = !l.bench_off.count(cell);
+                    char label[32];
+                    snprintf(label, sizeof(label), "%d##cell", it->second);
+                    if (ImGui::Checkbox(label, &on)) {
+                        if (on) l.bench_off.erase(cell); else l.bench_off.insert(cell);
+                        changed = true;
+                    }
+                    ImGui::PopID();
+                }
+            }
+            ImGui::EndTable();
+        }
+        return changed;
     }
 
     void draw_inspector(Layer& l) {
@@ -1563,7 +1753,19 @@ struct CompChemSpace : viamd::EventHandler {
 
         if (prop::section("Filter")) {
             prop::row("source");
-            changed |= ImGui::Combo("##source", &l.source, source_lbl, Source_Count);
+            {
+                static const struct { int bit; const char* name; } sources[] = {
+                    { Source_Literature, "Literature" }, { Source_Runs, "Own runs" }, { Source_Benchmarks, "Benchmarks" } };
+                for (const auto& s : sources) {
+                    ImGui::PushID(s.bit);
+                    bool on = (l.source & s.bit) != 0;
+                    if (ImGui::Checkbox(s.name, &on)) { l.source = on ? (l.source | s.bit) : (l.source & ~s.bit); changed = true; }
+                    ImGui::PopID();
+                    ImGui::SameLine();
+                }
+                ImGui::NewLine();
+            }
+            if (l.source & Source_Benchmarks) changed |= draw_benchmark_grid(l);
             prop::row("family");
             {
                 const char* cur = l.family < 0 ? "Any" : family_colors[l.family].name;
@@ -1766,6 +1968,7 @@ struct CompChemSpace : viamd::EventHandler {
         if (ImGui::Begin("CompChem Space", &show_window, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse)) {
             for (Layer& l : layers) update_layer(l);
             draw_toolbar();
+            draw_live_status();
             if (show_sidebar) {
                 ImGui::BeginChild("##sidebar", ImVec2(320, 0), ImGuiChildFlags_ResizeX | ImGuiChildFlags_Borders);
                 draw_sidebar();

@@ -15,6 +15,56 @@ The results can then be viewed in the different windows exposed in the applicati
 
 ## Running VIAMD 
 
+Vsync is enabled by default. A separate 60 FPS frame limit also reduces idle
+work when vsync is unavailable or the display refreshes faster; change it in
+Visuals > Display, or set it to zero for no frame limit. These machine-specific
+settings are saved in the application's `imgui.ini`, not in a workspace.
+The workspace dashboard uses the locally built `build-kcsc/bin/viamd` executable
+when available; rebuild it after changes to this checkout.
+
+### KCSC workspace fork
+
+This workspace develops on **`kcsc-workspace`**, based on the
+[CompChemSpace feature branch](https://github.com/mathieulinares/viamd/tree/CompChemSpace):
+
+- `origin`: [mathieulinares/viamd](https://github.com/mathieulinares/viamd),
+  the development/push destination.
+- `upstream`: [scanberg/viamd](https://github.com/scanberg/viamd), retained for
+  upstream source updates, not the active workspace branch.
+- GitHub CLI's default repository is explicitly the user fork.
+
+Fetches from `origin` are scoped to `CompChemSpace` and `kcsc-*` branches.
+Historical unrelated fork branches can reference unavailable submodule commits;
+do not update submodule checkouts merely to follow those branches.
+
+The integration branch is currently local/unpublished. Existing workspace
+edits remain uncommitted and are also preserved in the named Git safety stash
+`KCSC safety snapshot before kcsc-workspace fork integration 2026-12-07`.
+Review/commit/publish are separate actions; no push was performed during setup.
+Rebuilding updates the executable on disk but does not restart an existing
+VIAMD session. Relaunch that session to use the rebuilt CompChemSpace feature.
+
+### Live KCSC calculation map
+
+In the surrounding workspace, CMake defaults `VIAMD_KCSC_IMPACT_DIR` to the
+adjacent `research/calculation-impact` directory. `KCSC_IMPACT_DIR` overrides
+that location at runtime and must be an absolute, nonempty directory.
+Standalone builds keep the bundled own-run dataset when neither is configured.
+Set the CMake cache path explicitly when moving the workspace.
+
+CompChem Space retains bundled literature and loads own calculations from the
+configured `runs.json`, polling every two seconds. Refresh replaces the data
+only after validation, preserving layer settings and view. Missing/invalid
+live data shows an error; an earlier valid snapshot remains explicitly stale.
+Bundled samples are never silently substituted for a configured ledger.
+
+The workspace map starts on **System Size**. **Unplaced own calculation
+attempts** lists failures and missing dimensions with identity, status and
+provenance; unknown energy is not zero. Hover cards also show attempt status.
+Only recorded CPU-package energy is used by the current workspace projection.
+The tracking contract is in the adjacent [research README](../research/README.md).
+Rebuilding does not restart a running VIAMD session.
+
 ### Windows
 For Windows, we recommend using the latest binary available on the [release page](https://github.com/scanberg/viamd/releases/).
 

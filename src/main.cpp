@@ -72,8 +72,10 @@
 #include <implot_internal.h>
 
 #include <stdio.h>
+#include <chrono>
 #include <cmath>
 #include <string>
+#include <thread>
 
 #include <viamd.h>
 #include <representation.h>
@@ -669,6 +671,7 @@ static void apply_visual_settings(void* user_data) {
     if (!(0 <= (int)v.anti_aliasing.mode && (int)v.anti_aliasing.mode < (int)AntiAliasingMode::Count)) v.anti_aliasing.mode = factory.anti_aliasing.mode;
     v.temporal_aa.jitter_samples = jitter_samples_options[jitter_samples_index(v.temporal_aa.jitter_samples)];
     state->settings.render_scale = MD_CLAMP(state->settings.render_scale, RENDER_SCALE_MIN, 1.0f);
+    state->app.window.max_fps = MD_CLAMP(state->app.window.max_fps, 0, 240);
     v.shadows.softness = MD_CLAMP(v.shadows.softness, SHADOW_SOFTNESS_MIN, SHADOW_SOFTNESS_MAX);
     if (!(0 <= (int)look.shading.mode && (int)look.shading.mode < postprocess_pipeline::ShadingMode_Count)) look.shading.mode = factory.shading.mode;
     if (!(0 <= (int)look.shading.colors && (int)look.shading.colors < postprocess_pipeline::ColorSpace_Count)) look.shading.colors = factory.shading.colors;
@@ -787,7 +790,9 @@ int main(int argc, char** argv) {
     app_settings::on_apply(apply_font_size, &state);
     // What the computer can handle, not what a figure looks like: kept per user as it is, never in a workspace
     state.app.window.vsync = true;
+    state.app.window.max_fps = 60;
     app_settings::bind(MD_STR_LIT("vsync"), &state.app.window.vsync);
+    app_settings::bind(MD_STR_LIT("max_fps"), &state.app.window.max_fps);
     app_settings::bind(MD_STR_LIT("render_scale"), &state.settings.render_scale);
     app_settings::bind(MD_STR_LIT("lazy_rendering"), &state.settings.lazy_rendering);
     app_settings::bind(MD_STR_LIT("shadows"), &state.visuals.shadows.enabled);
@@ -975,6 +980,7 @@ int main(int argc, char** argv) {
 
     // Main loop
     while (!state.app.window.should_close) {
+        const auto frame_start = std::chrono::steady_clock::now();
         // The frame for the profiler, in sections: the start (events, ImGui's new frame, files, components' frame
         // ticks), the windows, the main viewport's input, the update of the state, its upload, the rendering
         profiler::frame_begin();
@@ -1751,6 +1757,10 @@ int main(int argc, char** argv) {
 
         // Swap buffers
         application::swap_buffers(&state.app);
+        if (state.app.window.max_fps > 0) {
+            const auto frame_duration = std::chrono::duration<double>(1.0 / state.app.window.max_fps);
+            std::this_thread::sleep_until(frame_start + frame_duration);
+        }
     }
 
     interrupt_async_tasks(&state);
@@ -1967,6 +1977,10 @@ static void draw_main_menu(ApplicationState* data) {
             if (prop::section("Display")) {
                 prop::row("vsync", "Limit the frame rate to the display's refresh rate");
                 machine_dirty |= ImGui::Checkbox("##vsync", &data->app.window.vsync);
+                prop::row("frame limit", "Maximum frames per second, independently of vsync. Zero means unlimited.");
+                if (ImGui::SliderInt("##max_fps", &data->app.window.max_fps, 0, 240, "%d fps")) {
+                    machine_dirty = true;
+                }
 
                 // A fraction of each side, in steps of 5 %, and the size it renders at beside it
                 prop::row("resolution", "Render the scene at this fraction of the display's resolution and upscale it.\n"
