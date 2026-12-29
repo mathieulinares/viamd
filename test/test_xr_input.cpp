@@ -22,6 +22,8 @@ struct FakeRuntime {
     int fail_space_after = -1;
     unsigned spaces_created = 0;
     unsigned suggestions = 0;
+    XrPath x_path = XR_NULL_PATH, y_path = XR_NULL_PATH;
+    XrAction x_action = XR_NULL_HANDLE, y_action = XR_NULL_HANDLE;
     unsigned attached = 0;
     unsigned spaces_destroyed = 0;
     unsigned sets_destroyed = 0;
@@ -36,8 +38,10 @@ XRAPI_ATTR XrResult XRAPI_CALL xrResultToString(XrInstance, XrResult, char buffe
     return XR_SUCCESS;
 }
 
-XRAPI_ATTR XrResult XRAPI_CALL xrStringToPath(XrInstance, const char*, XrPath* path) {
+XRAPI_ATTR XrResult XRAPI_CALL xrStringToPath(XrInstance, const char* text, XrPath* path) {
     *path = runtime.next_path++;
+    if (!std::strcmp(text, "/user/hand/left/input/x/click")) runtime.x_path = *path;
+    if (!std::strcmp(text, "/user/hand/left/input/y/click")) runtime.y_path = *path;
     return XR_SUCCESS;
 }
 
@@ -51,8 +55,13 @@ XRAPI_ATTR XrResult XRAPI_CALL xrCreateAction(XrActionSet, const XrActionCreateI
     return XR_SUCCESS;
 }
 
-XRAPI_ATTR XrResult XRAPI_CALL xrSuggestInteractionProfileBindings(XrInstance, const XrInteractionProfileSuggestedBinding*) {
+XRAPI_ATTR XrResult XRAPI_CALL xrSuggestInteractionProfileBindings(XrInstance, const XrInteractionProfileSuggestedBinding* info) {
     ++runtime.suggestions;
+    for (uint32_t i = 0; i < info->countSuggestedBindings; ++i) {
+        const XrActionSuggestedBinding& binding = info->suggestedBindings[i];
+        if (binding.binding == runtime.x_path) runtime.x_action = binding.action;
+        if (binding.binding == runtime.y_path) runtime.y_action = binding.action;
+    }
     return XR_SUCCESS;
 }
 
@@ -124,6 +133,9 @@ UTEST(viamd_xr_input, updates_and_clears_controller_state) {
     vr::Input input = {};
     ASSERT_TRUE(vr::input_initialize(&input, handle<XrInstance>(1), handle<XrSession>(2)));
     EXPECT_EQ(2U, runtime.suggestions);
+    EXPECT_EQ(input.toggle_ui, runtime.x_action);
+    EXPECT_EQ(input.recenter_ui, runtime.y_action);
+    EXPECT_NE(input.toggle_ui, input.recenter_ui);
     EXPECT_EQ(1U, runtime.attached);
     ASSERT_TRUE(vr::input_sync(&input, handle<XrSpace>(3), 123));
     EXPECT_TRUE(input.hands_state[0].aim.active);
@@ -136,6 +148,7 @@ UTEST(viamd_xr_input, updates_and_clears_controller_state) {
     EXPECT_NEAR(-0.5f, input.hands_state[0].thumbstick.y, 0.0001f);
     EXPECT_TRUE(input.hands_state[0].toggle_ui.pressed);
     EXPECT_TRUE(input.hands_state[0].toggle_ui.changed);
+    EXPECT_TRUE(input.hands_state[0].recenter_ui.pressed);
 
     runtime.pose_active = false;
     runtime.value_active = false;
@@ -143,6 +156,7 @@ UTEST(viamd_xr_input, updates_and_clears_controller_state) {
     EXPECT_FALSE(input.hands_state[0].aim.active);
     EXPECT_FALSE(input.hands_state[0].aim.position_valid);
     EXPECT_FALSE(input.hands_state[0].toggle_ui.pressed);
+    EXPECT_FALSE(input.hands_state[0].recenter_ui.pressed);
     EXPECT_NEAR(0.0f, input.hands_state[0].trigger.value, 0.0001f);
 
     runtime.pose_active = true;

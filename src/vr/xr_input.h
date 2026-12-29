@@ -37,6 +37,7 @@ struct ControllerState {
     ControllerFloat squeeze;
     ControllerStick thumbstick;
     ControllerButton toggle_ui;
+    ControllerButton recenter_ui;
     ControllerButton reset_view;
 };
 
@@ -51,6 +52,7 @@ struct Input {
     XrAction squeeze = XR_NULL_HANDLE;
     XrAction thumbstick = XR_NULL_HANDLE;
     XrAction toggle_ui = XR_NULL_HANDLE;
+    XrAction recenter_ui = XR_NULL_HANDLE;
     XrAction reset_view = XR_NULL_HANDLE;
     XrSpace aim_spaces[2] = {};
     XrSpace grip_spaces[2] = {};

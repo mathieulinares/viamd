@@ -30,6 +30,11 @@ struct ViewParam;
 
 namespace raytrace {
 
+struct Context;
+Context* context_create();
+void context_swap(Context* context);
+void context_destroy(Context* context);
+
 constexpr int GRID_SCALE_MAX = 4;           // Desc::moving_scale
 
 struct Settings {

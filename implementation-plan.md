@@ -25,11 +25,18 @@ focus loss or inactive actions, and pose validity and tracking are exposed
 separately. Grips move, rotate and scale the molecular view; the right trigger
 selects opaque representations, the right thumbstick steps through frames,
 and right A resets the view. Simulated input has exercised these controls;
-Quest controller behavior remains unverified.
+Quest controller behavior remains unverified. An experimental world-locked
+composition layer displays a copy of the desktop window; left X toggles it,
+left Y recenters it, and the right controller can point and click. This has
+only been tested with simulated input. Native file dialogs and text entry
+still require the desktop.
 
 Milestone one is not yet accepted: Quest/WiVRn hardware, tracking, color,
 comfort, performance, and representative complex scenes still need testing.
-Spatial UI, its X/Y controls, and the USB helper remain future work.
+Quest validation, a dedicated spatial UI, and the USB helper remain future work.
+Experimental, session-only VR switches allow testing TAA, post-process depth
+of field and per-eye ray-traced lighting. They default off and have been
+exercised with a simulated headset, not Quest hardware.
 
 ## 1. Establish the development environment
 
@@ -135,7 +142,8 @@ Spatial UI, its X/Y controls, and the USB helper remain future work.
   trigger selection, timeline scrubbing, UI toggle/recenter and view reset.
   Keep the molecule transform separate from molecular coordinates so
   measurements and saved data retain their original units.
-- Render Dear ImGui into an offscreen swapchain and submit a quad layer.
+- The initial quad layer copies the desktop window; a dedicated offscreen
+  Dear ImGui panel remains future work.
   Negotiate supported formats and layer limits; validate alpha, color space,
   size and compositor behavior on WiVRn instead of assuming hardware
   reprojection or text quality. Keep desktop UI usable.

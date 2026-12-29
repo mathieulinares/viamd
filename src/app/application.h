@@ -48,6 +48,7 @@ bool initialize(Context* ctx, size_t width, size_t height, md_str_t title);
 void shutdown(Context* ctx);
 void update(Context* ctx);
 void render_imgui(Context* ctx);
+void set_virtual_pointer(bool active, float x, float y, bool pressed);
 void swap_buffers(Context* ctx);
 void set_swap_interval(int interval);
 

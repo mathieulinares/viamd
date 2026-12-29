@@ -41,6 +41,21 @@ static inline md_float4x4_t pose_matrix(const Pose& pose, float units_per_meter)
     return result;
 }
 
+static inline bool panel_intersection(const Pose& panel, float width, float height, const Pose& aim, md_float2_t* uv) {
+    if (width <= 0.0f || height <= 0.0f) return false;
+    const md_float4x4_t ray = md_float4x4_inverse(pose_matrix(panel, 1.0f)) * pose_matrix(aim, 1.0f);
+    const md_float3_t origin = {ray.col[3].x, ray.col[3].y, ray.col[3].z};
+    const md_float3_t direction = {-ray.col[2].x, -ray.col[2].y, -ray.col[2].z};
+    if (direction.z >= -0.00001f) return false;
+    const float t = -origin.z / direction.z;
+    if (t <= 0.0f) return false;
+    const float x = origin.x + t * direction.x;
+    const float y = origin.y + t * direction.y;
+    if (fabsf(x) > width * 0.5f || fabsf(y) > height * 0.5f) return false;
+    *uv = {x / width + 0.5f, 0.5f - y / height};
+    return true;
+}
+
 static inline md_float4x4_t eye_view(const Pose& eye, const Pose& reference,
                                       float units_per_meter, md_float4x4_t desktop_view) {
     const md_float4x4_t relative = md_float4x4_inverse(pose_matrix(reference, units_per_meter)) *
@@ -62,6 +77,13 @@ static inline md_float4x4_t eye_projection(const Fov& fov, float near_plane, flo
     return md_float4x4_frustum(tanf(fov.left) * near_plane, tanf(fov.right) * near_plane,
                                tanf(fov.down) * near_plane, tanf(fov.up) * near_plane,
                                near_plane, far_plane);
+}
+
+static inline md_float4x4_t jitter_projection(md_float4x4_t projection, md_float2_t jitter, uint32_t width, uint32_t height) {
+    md_float4x4_t offset = md_float4x4_ident();
+    offset.elem[3][0] = -2.0f * jitter.x / (float)width;
+    offset.elem[3][1] = -2.0f * jitter.y / (float)height;
+    return offset * projection;
 }
 
 }

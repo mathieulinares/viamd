@@ -84,7 +84,7 @@ struct Grid {
 // Of raytrace_filter.frag
 enum FilterPass { MEAN, FIT, CARRY, BEGIN, SHRINK, ENLARGE, BESIDE, LAYERS_MEAN, LAYERS_FIT, LAYERS_CARRY, LAYERS_BEGIN, LAYERS_ENLARGE, LAYERS_APPLY, FILTER_PASSES };
 
-static struct {
+struct TraceGl {
     bool   failed = false;
     GLuint vao = 0;
     GLuint trace[2][2][VOLUMES_MAX + 1][3] = {};    // With copies, translucent faces, so many volumes, of the layers, only what these are: made when first used
@@ -114,7 +114,8 @@ static struct {
     int    part_samples = 1;
     uint64_t resolved = 0;      // What the result is of, and of how many samples
     int    resolved_samples = 0;
-} gl;
+};
+static TraceGl gl;
 
 // ### HIERARCHY ###
 
@@ -578,20 +579,60 @@ struct Meshes {
 };
 
 // And what is to be, as it is given and then as the shaders read it
-static struct {
+struct NextScene {
     Scene     scene;
     md_tick_t began = 0;
     std::vector<Model> models;                  // The first: what is neither of a mesh nor in copies. More than are used, for their memory:
     size_t    used = 1;                         // getting it anew takes as long as filling it
     Meshes    meshes;
     std::future<void> making;
-} next;
+};
+static NextScene next;
 
 // The meshes of a scene that follows the atoms, which are made anew only every few frames, and the next ones
-static struct {
+struct FollowedScene {
     Meshes meshes;
     std::future<Meshes> making;
-} followed;
+};
+static FollowedScene followed;
+
+struct Context {
+    TraceGl gl;
+    Scene scene;
+    NextScene next;
+    FollowedScene followed;
+};
+
+Context* context_create() {
+    return new Context{};
+}
+
+void context_swap(Context* context) {
+    MD_ASSERT(context);
+    // The scene builder refers to the current global next scene.
+    if (next.making.valid()) next.making.wait();
+    const int active_grid = gl.grid ? (int)(gl.grid - gl.grids) : -1;
+    const int active_shown = gl.shown ? (int)(gl.shown - gl.grids) : -1;
+    const int other_grid = context->gl.grid ? (int)(context->gl.grid - context->gl.grids) : -1;
+    const int other_shown = context->gl.shown ? (int)(context->gl.shown - context->gl.grids) : -1;
+    std::swap(gl, context->gl);
+    // Grid pointers refer into their owning state and must follow it across the swap.
+    gl.grid = other_grid >= 0 ? &gl.grids[other_grid] : nullptr;
+    gl.shown = other_shown >= 0 ? &gl.grids[other_shown] : nullptr;
+    context->gl.grid = active_grid >= 0 ? &context->gl.grids[active_grid] : nullptr;
+    context->gl.shown = active_shown >= 0 ? &context->gl.grids[active_shown] : nullptr;
+    std::swap(scene, context->scene);
+    std::swap(next, context->next);
+    std::swap(followed, context->followed);
+}
+
+void context_destroy(Context* context) {
+    if (!context) return;
+    context_swap(context);
+    shutdown();
+    context_swap(context);
+    delete context;
+}
 
 static void scene_free(Scene& s) {
     glDeleteTextures(VOLUMES_MAX, s.bounds);

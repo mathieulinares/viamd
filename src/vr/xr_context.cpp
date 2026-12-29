@@ -45,6 +45,7 @@ struct Context {
     bool reported_frame = false;
     Input input = {};
     Swapchain eyes[2];
+    Swapchain panel;
 };
 
 Context ctx;
@@ -116,6 +117,11 @@ bool init_impl(GLFWwindow* window) {
     XrSystemGetInfo system_info{XR_TYPE_SYSTEM_GET_INFO};
     system_info.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
     if (!check(xrGetSystem(ctx.instance, &system_info, &ctx.system), "xrGetSystem")) return false;
+    XrSystemProperties system_properties{XR_TYPE_SYSTEM_PROPERTIES};
+    if (!check(xrGetSystemProperties(ctx.instance, ctx.system, &system_properties), "xrGetSystemProperties")) return false;
+    if (system_properties.graphicsProperties.maxLayerCount < 2) {
+        MD_LOG_ERROR("OpenXR: runtime supports only one layer; the spatial UI is unavailable");
+    }
 
     PFN_xrGetOpenGLGraphicsRequirementsKHR requirements_fn = nullptr;
     if (!check(xrGetInstanceProcAddr(ctx.instance, "xrGetOpenGLGraphicsRequirementsKHR",
@@ -215,6 +221,16 @@ bool init_impl(GLFWwindow* window) {
     for (unsigned i = 0; i < 2; ++i) {
         if (!create_swapchain(ctx.eyes[i], views[i], *rgba)) return false;
     }
+    if (system_properties.graphicsProperties.maxLayerCount >= 2) {
+        XrViewConfigurationView panel_view{XR_TYPE_VIEW_CONFIGURATION_VIEW};
+        panel_view.recommendedImageRectWidth = std::min(1600u, system_properties.graphicsProperties.maxSwapchainImageWidth);
+        panel_view.recommendedImageRectHeight = std::min(1200u, system_properties.graphicsProperties.maxSwapchainImageHeight);
+        if (!panel_view.recommendedImageRectWidth || !panel_view.recommendedImageRectHeight) {
+            MD_LOG_ERROR("OpenXR: runtime reports an invalid maximum swapchain size");
+            return false;
+        }
+        if (!create_swapchain(ctx.panel, panel_view, *rgba)) return false;
+    }
     return true;
 }
 
@@ -302,7 +318,13 @@ bool frame(RenderEye render_eye, ProcessInput process_input, void* user) {
         {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}
     };
     XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
-    const XrCompositionLayerBaseHeader* layers[] = {reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer)};
+    XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
+    const XrCompositionLayerBaseHeader* layers[] = {
+        reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer),
+        reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad),
+    };
+    Panel panel;
+    panel.available = ctx.panel.handle != XR_NULL_HANDLE;
     bool submit = false;
     bool input_processed = false;
     if (state.shouldRender && ok) {
@@ -323,7 +345,7 @@ bool frame(RenderEye render_eye, ProcessInput process_input, void* user) {
                 {views[0].pose.orientation.x, views[0].pose.orientation.y,
                  views[0].pose.orientation.z, views[0].pose.orientation.w},
             };
-            if (process_input) process_input(ctx.reference_generation, &head, user);
+            if (process_input) process_input(ctx.reference_generation, &head, &panel, user);
             input_processed = true;
             submit = true;
             GLint previous_fbo = 0;
@@ -384,13 +406,71 @@ bool frame(RenderEye render_eye, ProcessInput process_input, void* user) {
             layer.space = ctx.space;
             layer.viewCount = 2;
             layer.views = projections;
+
+            if (ok && panel.visible && panel.source_width && panel.source_height) {
+                Swapchain& target = ctx.panel;
+                XrSwapchainImageAcquireInfo acquire{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+                uint32_t image_index = 0;
+                ok = check(xrAcquireSwapchainImage(target.handle, &acquire, &image_index), "xrAcquireSwapchainImage (UI)");
+                if (ok) {
+                    XrSwapchainImageWaitInfo image_wait{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+                    image_wait.timeout = XR_INFINITE_DURATION;
+                    const XrResult result = xrWaitSwapchainImage(target.handle, &image_wait);
+                    const bool waited = result == XR_SUCCESS;
+                    if (!waited) {
+                        if (XR_FAILED(result)) check(result, "xrWaitSwapchainImage (UI)");
+                        else MD_LOG_ERROR("OpenXR: UI swapchain image wait did not complete (%d)", (int)result);
+                        ok = false;
+                    } else if (image_index >= target.images.size()) {
+                        MD_LOG_ERROR("OpenXR: invalid UI swapchain image index");
+                        ok = false;
+                    } else {
+                        GLint read_fbo = 0, draw_fbo = 0, read_buffer = 0;
+                        glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
+                        glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo);
+                        glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+                        glGetIntegerv(GL_READ_BUFFER, &read_buffer);
+                        glReadBuffer(GL_BACK);
+                        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target.framebuffer);
+                        glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target.images[image_index].image, 0);
+                        if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+                            MD_LOG_ERROR("OpenXR: UI swapchain framebuffer is incomplete");
+                            ok = false;
+                        } else {
+                            glDrawBuffer(GL_COLOR_ATTACHMENT0);
+                            const GLboolean srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
+                            glDisable(GL_FRAMEBUFFER_SRGB);
+                            glBlitFramebuffer(0, 0, (int)panel.source_width, (int)panel.source_height,
+                                              0, 0, (int)target.width, (int)target.height,
+                                              GL_COLOR_BUFFER_BIT, GL_LINEAR);
+                            if (srgb) glEnable(GL_FRAMEBUFFER_SRGB);
+                        }
+                        glReadBuffer((GLenum)read_buffer);
+                        glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read_fbo);
+                        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw_fbo);
+                    }
+                    if (waited) {
+                        XrSwapchainImageReleaseInfo release{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+                        if (!check(xrReleaseSwapchainImage(target.handle, &release), "xrReleaseSwapchainImage (UI)")) ok = false;
+                    }
+                }
+                quad.space = ctx.space;
+                quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+                quad.subImage.swapchain = target.handle;
+                quad.subImage.imageRect.extent = {(int32_t)target.width, (int32_t)target.height};
+                quad.pose.position = {panel.position[0], panel.position[1], panel.position[2]};
+                quad.pose.orientation = {panel.orientation[0], panel.orientation[1], panel.orientation[2], panel.orientation[3]};
+                quad.size = {panel.width, panel.height};
+            } else {
+                panel.visible = false;
+            }
         }
     }
-    if (ok && !input_processed && process_input) process_input(ctx.reference_generation, nullptr, user);
+    if (ok && !input_processed && process_input) process_input(ctx.reference_generation, nullptr, &panel, user);
     XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
     end.displayTime = state.predictedDisplayTime;
     end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-    end.layerCount = submit && ok ? 1 : 0;
+    end.layerCount = submit && ok ? (panel.visible ? 2 : 1) : 0;
     end.layers = end.layerCount ? layers : nullptr;
     if (!check(xrEndFrame(ctx.session, &end), "xrEndFrame")) ok = false;
     if (ok && end.layerCount && !ctx.reported_frame) {
@@ -408,6 +488,10 @@ void shutdown() {
         if (eye.handle) xrDestroySwapchain(eye.handle);
         eye = {};
     }
+    if (ctx.panel.depth) glDeleteRenderbuffers(1, &ctx.panel.depth);
+    if (ctx.panel.framebuffer) glDeleteFramebuffers(1, &ctx.panel.framebuffer);
+    if (ctx.panel.handle) xrDestroySwapchain(ctx.panel.handle);
+    ctx.panel = {};
     if (ctx.space) xrDestroySpace(ctx.space);
     if (ctx.session) xrDestroySession(ctx.session);
     input_destroy_actions(&ctx.input);

@@ -53,6 +53,16 @@ UTEST(viamd_camera, xr_projection_maps_asymmetric_frustum_edges) {
     EXPECT_NEAR(1.0f, top.y / top.w, 1.0e-5f);
 }
 
+UTEST(viamd_camera, xr_projection_jitter_shifts_pixels_without_changing_depth) {
+    const md_float4x4_t projection = vr::eye_projection({-0.8f, 0.6f, 0.7f, -0.5f}, 2.5f, 500.0f);
+    const md_float4_t point = {1, 2, -10, 1};
+    const md_float4_t before = projection * point;
+    const md_float4_t after = vr::jitter_projection(projection, {0.25f, -0.5f}, 1000, 500) * point;
+    EXPECT_NEAR(-0.5f / 1000.0f, after.x / after.w - before.x / before.w, 1.0e-6f);
+    EXPECT_NEAR(1.0f / 500.0f, after.y / after.w - before.y / before.w, 1.0e-6f);
+    EXPECT_NEAR(before.z / before.w, after.z / after.w, 1.0e-6f);
+}
+
 UTEST(viamd_camera, xr_eye_view_uses_room_motion_and_molecular_scale) {
     const vr::Pose reference = {{1, 2, 3}, {0, 0, 0, 1}};
     const vr::Pose left = {{0.97f, 2, 3}, {0, 0, 0, 1}};
@@ -90,6 +100,21 @@ UTEST(viamd_camera, xr_mirror_preserves_aspect_ratio_and_centers) {
     EXPECT_EQ(400U, landscape.height);
     EXPECT_EQ(0U, vr::fit_mirror(viewport, 0, 1000).width);
     EXPECT_EQ(1U, vr::fit_mirror({0, 0, 1, 1}, 1, 1000).width);
+}
+
+UTEST(viamd_camera, xr_panel_raycast_maps_uv_and_rejects_misses) {
+    const vr::Pose panel = {{1, 2, -3}, md_quat_axis_angle(md_float3_set(0, 1, 0), 0.7f)};
+    vr::Pose aim = panel;
+    aim.position = panel.position + md_quat_mul_float3(panel.orientation, md_float3_set(0.5f, 0.25f, 1));
+    md_float2_t uv = {};
+    ASSERT_TRUE(vr::panel_intersection(panel, 2.0f, 1.0f, aim, &uv));
+    EXPECT_NEAR(0.75f, uv.x, 0.0001f);
+    EXPECT_NEAR(0.25f, uv.y, 0.0001f);
+    aim.position = panel.position + md_quat_mul_float3(panel.orientation, md_float3_set(2, 0, 1));
+    EXPECT_FALSE(vr::panel_intersection(panel, 2, 1, aim, &uv));
+    aim.position = panel.position + md_quat_mul_float3(panel.orientation, md_float3_set(0, 0, -1));
+    EXPECT_FALSE(vr::panel_intersection(panel, 2, 1, aim, &uv));
+    EXPECT_FALSE(vr::panel_intersection(panel, 0, 1, aim, &uv));
 }
 
 UTEST(viamd_camera, xr_one_hand_grab_moves_and_rotates_without_jumps) {

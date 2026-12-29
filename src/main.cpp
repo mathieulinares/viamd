@@ -481,6 +481,9 @@ struct XrEyeRender {
     bool iso_converged = true;
     ViewParam previous = {};
     bool previous_valid = false;
+    bool taa_enabled = false;
+    uint32_t jitter_frame = 0;
+    raytrace::Context* raytrace = nullptr;
 };
 
 static struct {
@@ -491,6 +494,13 @@ static struct {
     vr::GrabState grab = {};
     vr::ScrubState scrub = {};
     vr::TriggerState trigger = {};
+    bool experimental_taa = false;
+    bool experimental_dof = false;
+    bool experimental_ray_tracing = false;
+    vr::Panel panel = {};
+    bool panel_placed = false;
+    bool panel_capture = false;
+    float panel_pointer_x = 0.0f, panel_pointer_y = 0.0f;
     bool ray_visible = false;
     md_float3_t ray_start = {};
     md_float3_t ray_end = {};
@@ -548,7 +558,7 @@ struct SceneDetail {
 static constexpr int RAY_TRACING_STILL_FRAMES = 2;     // that the view has to be the same before it is traced as one that stands still
 
 // The main view's (trace_light)
-static struct {
+struct RayTracingState {
     raytrace::Light traced;             // of the frame
     uint64_t scene = 0;                 // what is traced
     SceneDetail detail;                 // and how coarse its splines are
@@ -578,7 +588,11 @@ static struct {
     RayTracingPace pace_moving = {.pace = 1};   // of the frames in which the view moves, all of which are filtered. From few on up
     bool  moved = false;                // the last frame was one of those
     int   fixed_pace_moving = -1;       // measuring (raytrace_measure.inl): that instead, and a sample for each pixel in a frame of a view that stands still
-} ray_tracing;
+};
+static RayTracingState ray_tracing;
+#if VIAMD_ENABLE_OPENXR
+static RayTracingState xr_ray_tracing[2];
+#endif
 static bool ray_tracing_on(const ApplicationState* state);
 static void draw_isosurfaces_opaque(ApplicationState* state, const IsoMeshSurfaces& meshes);
 static void measure_frame_end();
@@ -2905,6 +2919,16 @@ static void draw_main_menu(ApplicationState* data) {
             ImGui::EndMenu();
         }
         if (ImGui::BeginMenu("Settings")) {
+#if VIAMD_ENABLE_OPENXR
+            if (xr_render_state.active && ImGui::BeginMenu("VR Effects (experimental)")) {
+                ImGui::TextDisabled("May reduce comfort and frame rate");
+                ImGui::Checkbox("Temporal anti-aliasing", &xr_render_state.experimental_taa);
+                ImGui::Checkbox("Depth of field", &xr_render_state.experimental_dof);
+                ImGui::Checkbox("Ray-traced lighting", &xr_render_state.experimental_ray_tracing);
+                ImGui::TextDisabled("Uses the desktop effect settings");
+                ImGui::EndMenu();
+            }
+#endif
             if (ImGui::Checkbox("Keep Representations", &data->settings.keep_representations)) {
                 app_settings::mark_dirty();
             }
@@ -8030,7 +8054,7 @@ static void render_scene(ApplicationState* state, const IsoMeshSurfaces* shared_
     IsoMeshSurfaces own_meshes;
     if (!shared_meshes) iso_mesh_surfaces_update(&own_meshes, state);
     const IsoMeshSurfaces& iso_meshes = shared_meshes ? *shared_meshes : own_meshes;
-    if (!xr_view) ray_tracing.follows = ray_tracing_follow(state, iso_meshes);
+    if (!xr_view || state->visuals.ray_tracing.enabled) ray_tracing.follows = ray_tracing_follow(state, iso_meshes);
 
     PUSH_GPU_SECTION("G-Buffer fill")
     md_gl_gbuffer_begin(&state->gbuffer);
@@ -8056,8 +8080,9 @@ static void render_scene(ApplicationState* state, const IsoMeshSurfaces* shared_
     const uint32_t radiance_depth = distances ? md_gl_gbuffer_radiance_depth(&state->gbuffer) : 0;
     const bool radiance_written = draw_representations_transparent(state, iso_meshes, radiance_depth);
 
-    const raytrace::Light light = xr_view ? raytrace::Light{} : measure_trace(state, iso_meshes);
-    if (!xr_view) {
+    const raytrace::Light light = xr_view ? (state->visuals.ray_tracing.enabled ? trace_light(state, iso_meshes) : raytrace::Light{})
+                                          : measure_trace(state, iso_meshes);
+    if (!xr_view || state->visuals.ray_tracing.enabled) {
         ray_tracing.traced = light;
         state->render.traced = light.done;
         if (radiance_written) raytrace::shade_layers(light, state->gbuffer.radiance);
@@ -8100,13 +8125,18 @@ static bool xr_initialize(ApplicationState* state) {
         return false;
     }
     xr_render_state.active = true;
-    VIAMD_LOG_INFO("OpenXR enabled: temporal anti-aliasing, depth of field, and ray-traced lighting are disabled in the headset");
+    VIAMD_LOG_INFO("OpenXR enabled: experimental VR effects are off by default (Settings > VR Effects)");
     return true;
 }
 
 static void xr_shutdown(ApplicationState* state) {
+    application::set_virtual_pointer(false, 0, 0, false);
     if (!xr_render_state.active) return;
-    for (XrEyeRender& eye : xr_render_state.eyes) {
+    for (unsigned i = 0; i < 2; ++i) {
+        XrEyeRender& eye = xr_render_state.eyes[i];
+        raytrace::context_destroy(eye.raytrace);
+        if (xr_ray_tracing[i].captured) glDeleteSync(xr_ray_tracing[i].captured);
+        xr_ray_tracing[i] = {};
         md_gl_gbuffer_free(&eye.gbuffer);
         md_gl_marks_free(&eye.marks);
         if (eye.image.fbo) glDeleteFramebuffers(1, &eye.image.fbo);
@@ -8138,6 +8168,8 @@ static void xr_poll(ApplicationState* state) {
         vr::grab_release(&xr_render_state.grab);
         xr_render_state.scrub = {};
         xr_render_state.trigger = {};
+        xr_render_state.panel_capture = false;
+        application::set_virtual_pointer(false, 0, 0, false);
         xr_render_state.ray_visible = false;
         application::set_swap_interval(state->app.window.vsync ? 1 : 0);
     }
@@ -8232,12 +8264,14 @@ static void xr_pick_controller(XrFrameData& frame, const md_float4x4_t& controll
     }
 }
 
-static void xr_process_input(uint64_t reference_generation, const vr::Head* head, void* user) {
+static void xr_process_input(uint64_t reference_generation, const vr::Head* head, vr::Panel* output_panel, void* user) {
     auto& frame = *static_cast<XrFrameData*>(user);
     ApplicationState* state = frame.state;
     const vr::ControllerState* controllers = vr::controllers();
     constexpr float units_per_meter = 50.0f;
     xr_render_state.ray_visible = false;
+    bool pointer_active = false;
+    bool pointer_pressed = false;
 
     if (head) {
         const vr::Pose current_head = {{head->position[0], head->position[1], head->position[2]},
@@ -8246,9 +8280,36 @@ static void xr_process_input(uint64_t reference_generation, const vr::Head* head
             xr_render_state.reference = current_head;
             xr_render_state.reference_generation = reference_generation;
             xr_render_state.reference_valid = true;
+            xr_render_state.panel_placed = false;
+            xr_render_state.panel_capture = false;
             vr::grab_release(&xr_render_state.grab);
             for (XrEyeRender& eye : xr_render_state.eyes) eye.previous_valid = false;
         }
+
+        vr::Panel& panel = xr_render_state.panel;
+        panel.available = output_panel->available;
+        if (!panel.available) panel.visible = false;
+        const vr::ControllerButton& toggle = controllers[0].toggle_ui;
+        const vr::ControllerButton& recenter = controllers[0].recenter_ui;
+        if (panel.available && toggle.active && toggle.changed && toggle.pressed) {
+            panel.visible = !panel.visible;
+            if (!panel.visible) xr_render_state.panel_capture = false;
+        }
+        const bool recenter_pressed = recenter.active && recenter.changed && recenter.pressed;
+        if (panel.visible && (!xr_render_state.panel_placed || recenter_pressed)) {
+            const md_float4x4_t head_matrix = vr::pose_matrix(current_head, 1.0f);
+            const md_float4_t center = head_matrix * md_float4_set(0, 0, -1.5f, 1);
+            panel.position[0] = center.x; panel.position[1] = center.y; panel.position[2] = center.z;
+            panel.orientation[0] = current_head.orientation.x; panel.orientation[1] = current_head.orientation.y;
+            panel.orientation[2] = current_head.orientation.z; panel.orientation[3] = current_head.orientation.w;
+            xr_render_state.panel_placed = true;
+        }
+        panel.source_width = state->app.framebuffer.width;
+        panel.source_height = state->app.framebuffer.height;
+        if (panel.source_width && panel.source_height) {
+            panel.height = panel.width * (float)panel.source_height / (float)panel.source_width;
+        }
+        *output_panel = panel;
 
         const md_float4x4_t reference_inv = md_float4x4_inverse(vr::pose_matrix(xr_render_state.reference, units_per_meter));
         if (controllers[1].reset_view.active && controllers[1].reset_view.changed && controllers[1].reset_view.pressed) {
@@ -8288,16 +8349,34 @@ static void xr_process_input(uint64_t reference_generation, const vr::Head* head
             xr_render_state.ray_end = {end.x, end.y, end.z};
             xr_render_state.ray_visible = true;
             const vr::ControllerFloat& trigger = controllers[1].trigger;
-            if (vr::trigger_update(&xr_render_state.trigger, trigger.active, trigger.value)) {
-                xr_pick_controller(frame, controller);
+            md_float2_t uv = {};
+            const vr::Pose panel_pose = {{panel.position[0], panel.position[1], panel.position[2]},
+                                         {panel.orientation[0], panel.orientation[1], panel.orientation[2], panel.orientation[3]}};
+            const bool hit_panel = panel.visible && panel.source_width && panel.source_height && xr_render_state.panel_placed &&
+                                   vr::panel_intersection(panel_pose, panel.width, panel.height, pose, &uv);
+            const bool pressed = vr::trigger_update(&xr_render_state.trigger, trigger.active, trigger.value);
+            if (pressed) {
+                if (hit_panel) xr_render_state.panel_capture = true;
+                else xr_pick_controller(frame, controller);
             }
+            if (!xr_render_state.trigger.pressed) xr_render_state.panel_capture = false;
+            if (hit_panel) {
+                xr_render_state.panel_pointer_x = uv.x * ImGui::GetIO().DisplaySize.x;
+                xr_render_state.panel_pointer_y = uv.y * ImGui::GetIO().DisplaySize.y;
+            }
+            pointer_active = hit_panel || xr_render_state.panel_capture;
+            pointer_pressed = xr_render_state.panel_capture && xr_render_state.trigger.pressed;
         } else {
             xr_render_state.trigger = {};
+            xr_render_state.panel_capture = false;
         }
     } else {
         vr::grab_release(&xr_render_state.grab);
         xr_render_state.trigger = {};
+        xr_render_state.panel_capture = false;
     }
+    application::set_virtual_pointer(pointer_active, xr_render_state.panel_pointer_x,
+                                     xr_render_state.panel_pointer_y, pointer_pressed);
 
     const vr::ControllerStick& stick = controllers[1].thumbstick;
     const int steps = vr::scrub_update(&xr_render_state.scrub, stick.active, stick.x, state->app.timing.delta_s);
@@ -8317,6 +8396,19 @@ static bool xr_render_eye(const vr::Eye& view, unsigned index, void* user) {
     auto& frame = *static_cast<XrFrameData*>(user);
     ApplicationState* state = frame.state;
     XrEyeRender& eye = xr_render_state.eyes[index];
+    if (eye.taa_enabled != xr_render_state.experimental_taa) {
+        if (eye.post) md_gl_post_destroy(eye.post);
+        eye.post = nullptr;
+        eye.previous_valid = false;
+        eye.jitter_frame = 0;
+        eye.taa_enabled = xr_render_state.experimental_taa;
+    }
+    if (!xr_render_state.experimental_ray_tracing && eye.raytrace) {
+        raytrace::context_destroy(eye.raytrace);
+        eye.raytrace = nullptr;
+        if (xr_ray_tracing[index].captured) glDeleteSync(xr_ray_tracing[index].captured);
+        xr_ray_tracing[index] = {};
+    }
     if (!xr_render_state.reference_valid || xr_render_state.reference_generation != view.reference_generation) {
         xr_render_state.reference.position = {view.reference_position[0], view.reference_position[1], view.reference_position[2]};
         xr_render_state.reference.orientation = {view.reference_orientation[0], view.reference_orientation[1],
@@ -8349,9 +8441,11 @@ static bool xr_render_eye(const vr::Eye& view, unsigned index, void* user) {
               md_gl_marks_resize(&state->marks, (int)view.width, (int)view.height);
     if (ok) {
         image_resize(state, (int)view.width, (int)view.height);
-        state->visuals.anti_aliasing.enabled = false;
-        state->visuals.ray_tracing.enabled = false;
-        state->visuals.dof.enabled = false;
+        state->visuals.anti_aliasing.enabled = xr_render_state.experimental_taa;
+        state->visuals.anti_aliasing.mode = AntiAliasingMode::TAA;
+        state->visuals.temporal_aa.motion_blur.enabled = false;
+        state->visuals.ray_tracing.enabled = xr_render_state.experimental_ray_tracing;
+        state->visuals.dof.enabled = xr_render_state.experimental_dof;
         state->screenshot.path_to_file = {};
         state->view.mode = CameraMode::Perspective;
 
@@ -8367,6 +8461,11 @@ static bool xr_render_eye(const vr::Eye& view, unsigned index, void* user) {
             xr_render_state.grab.transform * camera_world_to_view_matrix(state->view.camera) * state->mold.unitcell_transform), scale);
         param.matrix.curr.proj = vr::eye_projection(fov, near_plane, far_plane);
         param.matrix.curr.proj_no_jitter = param.matrix.curr.proj;
+        if (xr_render_state.experimental_taa && state->visuals.temporal_aa.jitter) {
+            param.jitter.curr = state->view.jitter.sequence[eye.jitter_frame++ % jitter_count(state)] - 0.5f;
+            param.matrix.curr.proj = vr::jitter_projection(param.matrix.curr.proj, param.jitter.curr, view.width, view.height);
+        }
+        param.jitter.prev = eye.previous_valid ? eye.previous.jitter.curr : param.jitter.curr;
         param.matrix.inv.view = md_float4x4_inverse(param.matrix.curr.view);
         param.matrix.inv.proj = md_float4x4_inverse(param.matrix.curr.proj);
         param.matrix.curr.norm = md_float4x4_transpose(param.matrix.inv.view);
@@ -8377,7 +8476,19 @@ static bool xr_render_eye(const vr::Eye& view, unsigned index, void* user) {
         param.fov_y = view.angle_up - view.angle_down;
         state->view.param = param;
 
+        if (xr_render_state.experimental_ray_tracing) {
+            if (!eye.raytrace) {
+                eye.raytrace = raytrace::context_create();
+            }
+            raytrace::context_swap(eye.raytrace);
+            std::swap(ray_tracing, xr_ray_tracing[index]);
+            ray_tracing.fixed_pace_moving = 0;
+        }
         render_scene(state, frame.meshes, true);
+        if (xr_render_state.experimental_ray_tracing) {
+            std::swap(ray_tracing, xr_ray_tracing[index]);
+            raytrace::context_swap(eye.raytrace);
+        }
         eye.previous = param;
         eye.previous_valid = true;
 
@@ -8620,10 +8731,6 @@ static void render(ApplicationState* state) {
         lazy.marks_key = 0;
     }
 
-#if VIAMD_ENABLE_OPENXR
-    xr_render(state);
-#endif
-
     // The image kept, the marks over it, into the framebuffer bound, over its viewport
     auto present = [&]() {
         PUSH_GPU_SECTION("Present")
@@ -8708,6 +8815,9 @@ static void render(ApplicationState* state) {
     if (screenshot && !offscreen && settled) {
         screenshot_save(state);
     }
+#if VIAMD_ENABLE_OPENXR
+    xr_render(state);
+#endif
 }
 
 // The longest bond md_gl draws, covalent or weak (md_gl_draw_args_t max_bond_length): a longer one is taken to be across

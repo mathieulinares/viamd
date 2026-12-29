@@ -128,12 +128,13 @@ bool input_initialize(Input* input, XrInstance instance, XrSession session) {
         !action(input, &input->squeeze, XR_ACTION_TYPE_FLOAT_INPUT, "squeeze", "Squeeze") ||
         !action(input, &input->thumbstick, XR_ACTION_TYPE_VECTOR2F_INPUT, "thumbstick", "Thumbstick") ||
         !action(input, &input->toggle_ui, XR_ACTION_TYPE_BOOLEAN_INPUT, "toggle_ui", "Toggle UI") ||
+        !action(input, &input->recenter_ui, XR_ACTION_TYPE_BOOLEAN_INPUT, "recenter_ui", "Recenter UI") ||
         !action(input, &input->reset_view, XR_ACTION_TYPE_BOOLEAN_INPUT, "reset_view", "Reset view")) return false;
 
     const XrAction touch_actions[] = {
         input->aim, input->aim, input->grip, input->grip, input->trigger, input->trigger,
         input->squeeze, input->squeeze, input->thumbstick, input->thumbstick,
-        input->toggle_ui, input->toggle_ui, input->reset_view,
+        input->toggle_ui, input->recenter_ui, input->reset_view,
     };
     const char* touch_paths[] = {
         "/user/hand/left/input/aim/pose", "/user/hand/right/input/aim/pose",
@@ -182,6 +183,7 @@ bool input_sync(Input* input, XrSpace reference_space, XrTime predicted_time) {
             !float_state(input, input->squeeze, hand, &state.squeeze) ||
             !stick_state(input, hand, &state.thumbstick) ||
             !button_state(input, input->toggle_ui, hand, &state.toggle_ui) ||
+            !button_state(input, input->recenter_ui, hand, &state.recenter_ui) ||
             !button_state(input, input->reset_view, hand, &state.reset_view)) return false;
     }
     input->hands_state[0] = states[0];

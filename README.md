@@ -90,16 +90,30 @@ For an existing checkout, switch to `quest`, pull the pushed changes, and run
 
 The headset shows the molecular scene in stereo, with the left eye mirrored
 in the desktop viewport. Temporal anti-aliasing, depth of field, and
-ray-traced lighting are disabled in VR; the desktop settings are unchanged.
+ray-traced lighting are off in VR by default. To try them individually, use
+**Settings > VR Effects (experimental)** while VR is active. These switches
+reset when VR ends and do not change the desktop switches. The effects use
+the corresponding desktop parameters; VR anti-aliasing is TAA without motion
+blur. They may cause discomfort or poor performance, especially ray tracing;
+turn them off if needed. They have not been tested on Quest hardware.
+
 The mirror's plane gizmos are temporarily unavailable. Grip with one controller
 to move and rotate the molecule, or with both to scale and rotate it. The right
 trigger adds the object under the ray to the selection, the right thumbstick
 steps through trajectory frames, and right A recenters the view. Controller
-selection currently covers opaque representations. Spatial UI and its X/Y
-buttons are not implemented. The initial scale is 1 nm to 0.2 m.
-Stereo submission and controller input have been tested with simulated Monado
-input, not with a Quest headset. The `nucleotides.gro` test fixture rendered
-blank during a simulated VR session and remains unresolved.
+selection currently covers opaque representations. The initial scale is 1 nm
+to 0.2 m.
+
+Left X shows or hides a floating copy of the desktop window, initially hidden;
+left Y repositions it in front of the headset. Point the right controller at
+the panel and use the trigger to click or drag. Panel clicks do not also select
+the molecule. The panel includes the desktop mirror; text entry and native
+file dialogs still require the laptop. The runtime must support at least two
+composition layers for the panel.
+
+Stereo submission, controller input and the panel have been tested with
+simulated Monado input, not with a Quest headset. The `nucleotides.gro` test
+fixture rendered blank during a simulated VR session and remains unresolved.
 
 ## Documentation
 Documentation about VIAMD is available on the github [wiki](https://github.com/scanberg/viamd/wiki). The first two chapters relate to the [visual](https://github.com/scanberg/viamd/wiki/1.-Visual) and [analysis](https://github.com/scanberg/viamd/wiki/2.-Analysis) features, respectively, where we highlight the interactive part of the software. The third chapter focuses on the VIAMD [language](https://github.com/scanberg/viamd/wiki/3.-Language) used for scripting, and the fourth chapter proposes a series of [tutorial](https://github.com/scanberg/viamd/wiki/4.-Tutorials) (under construction). 

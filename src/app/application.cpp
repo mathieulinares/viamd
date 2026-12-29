@@ -500,12 +500,41 @@ void shutdown(Context* ctx) {
     md_memset(ctx, 0, sizeof(Context));
 }
 
+static struct {
+    bool active = false;
+    bool previous_active = false;
+    bool pressed = false;
+    bool saved_draw_cursor = false;
+    float x = 0.0f, y = 0.0f;
+} virtual_pointer;
+
+void set_virtual_pointer(bool active, float x, float y, bool pressed) {
+    virtual_pointer.active = active;
+    virtual_pointer.x = x;
+    virtual_pointer.y = y;
+    virtual_pointer.pressed = pressed;
+}
+
 void update(Context* ctx) {
     glfwPollEvents();
     check_c_numeric_locale();
 
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplGlfw_NewFrame();
+    ImGuiIO& io = ImGui::GetIO();
+    if (virtual_pointer.active) {
+        if (!virtual_pointer.previous_active) virtual_pointer.saved_draw_cursor = io.MouseDrawCursor;
+        io.MouseDrawCursor = true;
+        io.AddMousePosEvent(virtual_pointer.x, virtual_pointer.y);
+        io.AddMouseButtonEvent(0, virtual_pointer.pressed);
+    } else if (virtual_pointer.previous_active) {
+        io.MouseDrawCursor = virtual_pointer.saved_draw_cursor;
+        io.AddMouseButtonEvent(0, false);
+        double x = 0.0, y = 0.0;
+        glfwGetCursorPos((GLFWwindow*)data.internal_ctx.window.ptr, &x, &y);
+        io.AddMousePosEvent((float)x, (float)y);
+    }
+    virtual_pointer.previous_active = virtual_pointer.active;
     ImGui::NewFrame();
 
     if (ctx->window.width != data.internal_ctx.window.width || ctx->window.height != data.internal_ctx.window.height) {
