@@ -48,6 +48,16 @@ static inline md_float4x4_t eye_view(const Pose& eye, const Pose& reference,
     return md_float4x4_inverse(relative) * desktop_view;
 }
 
+// Keep the view rigid for impostor radii; divide its clip distances by the same scale.
+static inline md_float4x4_t unscale_view(md_float4x4_t view, float scale) {
+    for (int i = 0; i < 4; ++i) {
+        view.col[i].x /= scale;
+        view.col[i].y /= scale;
+        view.col[i].z /= scale;
+    }
+    return view;
+}
+
 static inline md_float4x4_t eye_projection(const Fov& fov, float near_plane, float far_plane) {
     return md_float4x4_frustum(tanf(fov.left) * near_plane, tanf(fov.right) * near_plane,
                                tanf(fov.down) * near_plane, tanf(fov.up) * near_plane,

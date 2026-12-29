@@ -1,4 +1,5 @@
 #include "xr_context.h"
+#include "xr_input.h"
 
 #include <gfx/gl.h>
 #include <core/md_log.h>
@@ -42,6 +43,7 @@ struct Context {
     bool reference_change_pending = false;
     XrTime reference_change_time = 0;
     bool reported_frame = false;
+    Input input = {};
     Swapchain eyes[2];
 };
 
@@ -161,6 +163,7 @@ bool init_impl(GLFWwindow* window) {
     session_info.next = &binding;
     session_info.systemId = ctx.system;
     if (!check(xrCreateSession(ctx.instance, &session_info, &ctx.session), "xrCreateSession")) return false;
+    if (!input_initialize(&ctx.input, ctx.instance, ctx.session)) return false;
 
     uint32_t space_count = 0;
     if (!check(xrEnumerateReferenceSpaces(ctx.session, 0, &space_count, nullptr), "xrEnumerateReferenceSpaces")) return false;
@@ -249,6 +252,7 @@ bool poll_events() {
             const auto& changed = *reinterpret_cast<const XrEventDataSessionStateChanged*>(&event);
             if (changed.session == ctx.session) {
                 ctx.state = changed.state;
+                if (ctx.state != XR_SESSION_STATE_FOCUSED) input_clear(&ctx.input);
                 if (ctx.state == XR_SESSION_STATE_READY) {
                     XrSessionBeginInfo begin{XR_TYPE_SESSION_BEGIN_INFO};
                     begin.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
@@ -272,7 +276,11 @@ bool running() {
     return ctx.running;
 }
 
-bool frame(RenderEye render_eye, void* user) {
+const ControllerState* controllers() {
+    return ctx.input.hands_state;
+}
+
+bool frame(RenderEye render_eye, ProcessInput process_input, void* user) {
     if (!ctx.running) return true;
     XrFrameWaitInfo wait{XR_TYPE_FRAME_WAIT_INFO};
     XrFrameState state{XR_TYPE_FRAME_STATE};
@@ -280,18 +288,24 @@ bool frame(RenderEye render_eye, void* user) {
     XrFrameBeginInfo begin{XR_TYPE_FRAME_BEGIN_INFO};
     if (!check(xrBeginFrame(ctx.session, &begin), "xrBeginFrame")) return false;
 
+    if (ctx.reference_change_pending && state.predictedDisplayTime >= ctx.reference_change_time) {
+        ++ctx.reference_generation;
+        ctx.reference_change_pending = false;
+    }
     bool ok = true;
+    if (ctx.state == XR_SESSION_STATE_FOCUSED) {
+        ok = input_sync(&ctx.input, ctx.space, state.predictedDisplayTime);
+    } else {
+        input_clear(&ctx.input);
+    }
     XrCompositionLayerProjectionView projections[2] = {
         {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}
     };
     XrCompositionLayerProjection layer{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
     const XrCompositionLayerBaseHeader* layers[] = {reinterpret_cast<const XrCompositionLayerBaseHeader*>(&layer)};
     bool submit = false;
-    if (state.shouldRender) {
-        if (ctx.reference_change_pending && state.predictedDisplayTime >= ctx.reference_change_time) {
-            ++ctx.reference_generation;
-            ctx.reference_change_pending = false;
-        }
+    bool input_processed = false;
+    if (state.shouldRender && ok) {
         XrViewLocateInfo locate{XR_TYPE_VIEW_LOCATE_INFO};
         locate.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
         locate.displayTime = state.predictedDisplayTime;
@@ -302,6 +316,15 @@ bool frame(RenderEye render_eye, void* user) {
         ok = check(xrLocateViews(ctx.session, &locate, &view_state, 2, &count, views), "xrLocateViews");
         const XrViewStateFlags valid = XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT;
         if (ok && count == 2 && (view_state.viewStateFlags & valid) == valid) {
+            const Head head = {
+                {(views[0].pose.position.x + views[1].pose.position.x) * 0.5f,
+                 (views[0].pose.position.y + views[1].pose.position.y) * 0.5f,
+                 (views[0].pose.position.z + views[1].pose.position.z) * 0.5f},
+                {views[0].pose.orientation.x, views[0].pose.orientation.y,
+                 views[0].pose.orientation.z, views[0].pose.orientation.w},
+            };
+            if (process_input) process_input(ctx.reference_generation, &head, user);
+            input_processed = true;
             submit = true;
             GLint previous_fbo = 0;
             glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &previous_fbo);
@@ -363,6 +386,7 @@ bool frame(RenderEye render_eye, void* user) {
             layer.views = projections;
         }
     }
+    if (ok && !input_processed && process_input) process_input(ctx.reference_generation, nullptr, user);
     XrFrameEndInfo end{XR_TYPE_FRAME_END_INFO};
     end.displayTime = state.predictedDisplayTime;
     end.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
@@ -377,6 +401,7 @@ bool frame(RenderEye render_eye, void* user) {
 }
 
 void shutdown() {
+    input_destroy_spaces(&ctx.input);
     for (Swapchain& eye : ctx.eyes) {
         if (eye.depth) glDeleteRenderbuffers(1, &eye.depth);
         if (eye.framebuffer) glDeleteFramebuffers(1, &eye.framebuffer);
@@ -385,6 +410,7 @@ void shutdown() {
     }
     if (ctx.space) xrDestroySpace(ctx.space);
     if (ctx.session) xrDestroySession(ctx.session);
+    input_destroy_actions(&ctx.input);
     if (ctx.instance) xrDestroyInstance(ctx.instance);
     ctx = {};
 }

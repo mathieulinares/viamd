@@ -38,20 +38,68 @@ itself.
 
 ### Experimental OpenXR on Linux
 
-OpenXR support is optional and disabled by default. For the X11/GLX build,
-install the OpenXR loader and development package, then configure with
-`-DVIAMD_ENABLE_OPENXR=ON`. Start a compatible OpenXR runtime such as WiVRn,
-connect the headset, and launch VIAMD with `--vr`; file paths may follow as
-usual. If the runtime or headset is unavailable, VIAMD reports the error and
-continues in desktop mode.
+OpenXR support is experimental, optional and disabled by default. It targets
+Linux with X11/GLX; use an X11 desktop session for the steps below. The Quest
+and its controllers have not yet been tested with VIAMD.
+
+#### Build on Ubuntu 24.04
+
+After the `quest` branch has been pushed, clone it and install the build
+dependencies (CMake 3.27 or newer is required):
+
+```bash
+sudo apt update
+sudo apt install build-essential cmake git pkgconf libgl1-mesa-dev \
+  libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev \
+  libgtk-3-dev libopenxr-dev adb
+git clone --branch quest --recursive https://github.com/mathieulinares/viamd.git
+cd viamd
+cmake -S . -B build/quest -DVIAMD_ENABLE_OPENXR=ON
+cmake --build build/quest --parallel 4
+```
+
+For an existing checkout, switch to `quest`, pull the pushed changes, and run
+`git submodule update --init --recursive` before the CMake commands.
+
+#### Connect Quest 3 and start VIAMD
+
+1. Install the WiVRn server/dashboard on the laptop and the compatible WiVRn
+   client on the headset using the [WiVRn setup guide](https://github.com/WiVRn/WiVRn#getting-started).
+   Start the dashboard and connect the headset. WiVRn sets the OpenXR runtime
+   while connected; check that another OpenXR application works first.
+2. For USB, enable developer mode if needed, authorize the laptop on the
+   headset, and check `adb devices`. With one authorized device connected,
+   start the WiVRn server and run:
+
+   ```bash
+   adb reverse tcp:9757 tcp:9757
+   adb shell am start -a android.intent.action.VIEW -d "wivrn+tcp://localhost" org.meumeu.wivrn
+   ```
+
+   This package name is for the Meta Store client. Other installations use
+   different names; see [WiVRn's wired connection instructions](https://github.com/WiVRn/WiVRn#troubleshooting).
+3. Once the headset is connected, run from the VIAMD checkout:
+
+   ```bash
+   ./build/quest/bin/viamd --vr
+   ```
+
+   File paths may follow `--vr`. Without `--vr`, VIAMD runs normally on the
+   desktop. If the runtime or headset is unavailable, VIAMD reports the error
+   and continues in desktop mode.
 
 The headset shows the molecular scene in stereo, with the left eye mirrored
 in the desktop viewport. Temporal anti-aliasing, depth of field, and
 ray-traced lighting are disabled in VR; the desktop settings are unchanged.
-The mirror's plane gizmos are temporarily unavailable. Controller input and
-the spatial UI are not implemented yet. The initial scale is 1 nm to 0.2 m.
-Stereo submission has been tested with a simulated Monado headset, but this
-integration has not yet been verified on a Quest headset.
+The mirror's plane gizmos are temporarily unavailable. Grip with one controller
+to move and rotate the molecule, or with both to scale and rotate it. The right
+trigger adds the object under the ray to the selection, the right thumbstick
+steps through trajectory frames, and right A recenters the view. Controller
+selection currently covers opaque representations. Spatial UI and its X/Y
+buttons are not implemented. The initial scale is 1 nm to 0.2 m.
+Stereo submission and controller input have been tested with simulated Monado
+input, not with a Quest headset. The `nucleotides.gro` test fixture rendered
+blank during a simulated VR session and remains unresolved.
 
 ## Documentation
 Documentation about VIAMD is available on the github [wiki](https://github.com/scanberg/viamd/wiki). The first two chapters relate to the [visual](https://github.com/scanberg/viamd/wiki/1.-Visual) and [analysis](https://github.com/scanberg/viamd/wiki/2.-Analysis) features, respectively, where we highlight the interactive part of the software. The third chapter focuses on the VIAMD [language](https://github.com/scanberg/viamd/wiki/3.-Language) used for scripting, and the fourth chapter proposes a series of [tutorial](https://github.com/scanberg/viamd/wiki/4.-Tutorials) (under construction). 

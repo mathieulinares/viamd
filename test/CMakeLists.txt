@@ -61,4 +61,10 @@ target_include_directories(viamd_test PRIVATE
 
 target_link_libraries(viamd_test PRIVATE viamd_core mdlib enkiTS)
 
+if (VIAMD_ENABLE_OPENXR)
+    target_sources(viamd_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../src/vr/xr_input.cpp)
+    target_compile_definitions(viamd_test PRIVATE VIAMD_ENABLE_OPENXR=1)
+    target_link_libraries(viamd_test PRIVATE OpenXR::openxr_loader)
+endif()
+
 add_test(NAME viamd_test COMMAND viamd_test)

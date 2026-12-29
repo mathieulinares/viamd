@@ -65,6 +65,8 @@
 
 #if VIAMD_ENABLE_OPENXR
 #include <vr/xr_context.h>
+#include <vr/xr_input.h>
+#include <vr/xr_controls.h>
 #include <vr/xr_math.h>
 #endif
 
@@ -486,6 +488,15 @@ static struct {
     bool reference_valid = false;
     uint64_t reference_generation = 0;
     vr::Pose reference = {};
+    vr::GrabState grab = {};
+    vr::ScrubState scrub = {};
+    vr::TriggerState trigger = {};
+    bool ray_visible = false;
+    md_float3_t ray_start = {};
+    md_float3_t ray_end = {};
+    md_gl_gbuffer_t picking_gbuffer = {};
+    isomesh::Target picking_iso_target = {};
+    bool picking_iso_converged = true;
     XrEyeRender eyes[2];
     uint32_t mirror_texture = 0;
     uint32_t mirror_fbo = 0;
@@ -8055,6 +8066,11 @@ static void render_scene(ApplicationState* state, const IsoMeshSurfaces* shared_
 
     PUSH_GPU_SECTION("Overlay")
     md_gl_gbuffer_bind_overlay(&state->gbuffer);
+#if VIAMD_ENABLE_OPENXR
+    if (xr_view && xr_render_state.ray_visible) {
+        md_gl_list_line(&state->gfx.overlay, xr_render_state.ray_start, xr_render_state.ray_end, 0xFF40BFFF);
+    }
+#endif
     draw_list(state, &state->gfx.overlay);
     POP_GPU_SECTION()
 
@@ -8100,6 +8116,8 @@ static void xr_shutdown(ApplicationState* state) {
     }
     if (xr_render_state.mirror_fbo) glDeleteFramebuffers(1, &xr_render_state.mirror_fbo);
     if (xr_render_state.mirror_texture) glDeleteTextures(1, &xr_render_state.mirror_texture);
+    md_gl_gbuffer_free(&xr_render_state.picking_gbuffer);
+    isomesh::target_free(&xr_render_state.picking_iso_target);
     vr::shutdown();
     xr_render_state = {};
     application::set_swap_interval(state->app.window.vsync ? 1 : 0);
@@ -8117,6 +8135,10 @@ static void xr_poll(ApplicationState* state) {
     } else if (was_running) {
         xr_render_state.mirror_valid = false;
         xr_render_state.reference_valid = false;
+        vr::grab_release(&xr_render_state.grab);
+        xr_render_state.scrub = {};
+        xr_render_state.trigger = {};
+        xr_render_state.ray_visible = false;
         application::set_swap_interval(state->app.window.vsync ? 1 : 0);
     }
 }
@@ -8125,6 +8147,171 @@ struct XrFrameData {
     ApplicationState* state;
     const IsoMeshSurfaces* meshes;
 };
+
+static void xr_pick_controller(XrFrameData& frame, const md_float4x4_t& controller_to_reference) {
+    ApplicationState* state = frame.state;
+    if (!md_gl_gbuffer_resize(&xr_render_state.picking_gbuffer, 3, 3)) {
+        VIAMD_LOG_ERROR("OpenXR: could not allocate controller picking target");
+        return;
+    }
+    GLint draw_fbo = 0, read_fbo = 0, pack_buffer = 0, viewport[4] = {};
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw_fbo);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read_fbo);
+    glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack_buffer);
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    const ViewParam saved_param = state->view.param;
+    const auto saved_mode = state->view.mode;
+    std::swap(state->gbuffer, xr_render_state.picking_gbuffer);
+    std::swap(iso_mesh_target, xr_render_state.picking_iso_target);
+    std::swap(iso_mesh_converged, xr_render_state.picking_iso_converged);
+
+    ViewParam param = {};
+    const float scale = xr_render_state.grab.scale;
+    param.matrix.curr.view = vr::unscale_view(md_float4x4_inverse(controller_to_reference) * xr_render_state.grab.transform *
+                             camera_world_to_view_matrix(state->view.camera) * state->mold.unitcell_transform, scale);
+    const float near_plane = 2.5f / scale;
+    const float far_plane = MD_MIN(MD_MAX(state->view.camera.far_plane, 3.5f), 250.0f) / scale;
+    param.matrix.curr.proj = md_float4x4_frustum(-0.001f * near_plane, 0.001f * near_plane,
+                                                -0.001f * near_plane, 0.001f * near_plane, near_plane, far_plane);
+    param.matrix.curr.proj_no_jitter = param.matrix.curr.proj;
+    param.matrix.inv.view = md_float4x4_inverse(param.matrix.curr.view);
+    param.matrix.inv.proj = md_float4x4_inverse(param.matrix.curr.proj);
+    param.matrix.curr.norm = md_float4x4_transpose(param.matrix.inv.view);
+    param.matrix.prev = param.matrix.curr;
+    param.matrix.layers_proj = param.matrix.curr.proj;
+    param.clip_planes = {near_plane, far_plane};
+    param.resolution = {3, 3};
+    param.fov_y = 0.002f;
+    state->view.param = param;
+    state->view.mode = CameraMode::Perspective;
+
+    md_gl_gbuffer_begin(&state->gbuffer);
+    draw_representations_opaque(state);
+    draw_isosurfaces_opaque(state, *frame.meshes);
+    draw_list(state, &state->gfx.world);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, state->gbuffer.fbo);
+    glReadBuffer(GL_COLOR_ATTACHMENT0 + MD_GL_GBUFFER_PICK);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+    uint32_t raw_idx = INVALID_PICKING_IDX;
+    float depth = 1.0f;
+    glReadPixels(1, 1, 1, 1, GL_RED_INTEGER, GL_UNSIGNED_INT, &raw_idx);
+    glReadPixels(1, 1, 1, 1, GL_DEPTH_COMPONENT, GL_FLOAT, &depth);
+
+    std::swap(iso_mesh_converged, xr_render_state.picking_iso_converged);
+    std::swap(iso_mesh_target, xr_render_state.picking_iso_target);
+    std::swap(state->gbuffer, xr_render_state.picking_gbuffer);
+    state->view.param = saved_param;
+    state->view.mode = saved_mode;
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, (GLuint)pack_buffer);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw_fbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read_fbo);
+    glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+
+    const PickingSpace* space = picking_handler_current_space(&state->picking_handler);
+    for (size_t i = 0; space && i < space->num_ranges; ++i) {
+        const PickingRange& range = space->ranges[i];
+        if (range.beg <= raw_idx && raw_idx < range.end) {
+            InteractionSurfaceEvent event = {};
+            event.surface_id = interaction_surface_main;
+            event.kind = InteractionSurfaceEventKind::Click;
+            event.selection_mode = InteractionSelectionMode::Append;
+            event.hit.source = interaction_surface_main;
+            event.hit.domain = range.domain;
+            event.hit.key = range.key;
+            event.hit.raw_idx = raw_idx;
+            event.hit.local_idx = raw_idx - range.beg;
+            event.hit.frame_idx = state->picking_handler.frame_idx;
+            event.hit.depth = depth;
+            event.clip_to_world = param.matrix.inv.view * param.matrix.inv.proj;
+            event.world_to_clip = param.matrix.curr.proj * param.matrix.curr.view;
+            event.hit.world_pos = md_float4x4_unproject({1.5f, 1.5f, depth}, event.clip_to_world, {0, 0, 3, 3});
+            viamd::event_system_broadcast_event(viamd::EventType_ViamdInteractionSurface,
+                                                viamd::EventPayloadType_InteractionSurfaceEvent, &event);
+            break;
+        }
+    }
+}
+
+static void xr_process_input(uint64_t reference_generation, const vr::Head* head, void* user) {
+    auto& frame = *static_cast<XrFrameData*>(user);
+    ApplicationState* state = frame.state;
+    const vr::ControllerState* controllers = vr::controllers();
+    constexpr float units_per_meter = 50.0f;
+    xr_render_state.ray_visible = false;
+
+    if (head) {
+        const vr::Pose current_head = {{head->position[0], head->position[1], head->position[2]},
+                                       {head->orientation[0], head->orientation[1], head->orientation[2], head->orientation[3]}};
+        if (!xr_render_state.reference_valid || xr_render_state.reference_generation != reference_generation) {
+            xr_render_state.reference = current_head;
+            xr_render_state.reference_generation = reference_generation;
+            xr_render_state.reference_valid = true;
+            vr::grab_release(&xr_render_state.grab);
+            for (XrEyeRender& eye : xr_render_state.eyes) eye.previous_valid = false;
+        }
+
+        const md_float4x4_t reference_inv = md_float4x4_inverse(vr::pose_matrix(xr_render_state.reference, units_per_meter));
+        if (controllers[1].reset_view.active && controllers[1].reset_view.changed && controllers[1].reset_view.pressed) {
+            reset_view(&state->view.target, state->mold.state, &state->representation.visibility_mask,
+                       state->view.camera.fov_y, view_aspect_ratio(*state), &state->mold.sys, state->view.assembly);
+            state->view.camera = state->view.target;
+            xr_render_state.grab = {};
+            xr_render_state.grab.transform = reference_inv * vr::pose_matrix(current_head, units_per_meter);
+        } else {
+            vr::GrabHand hands[2] = {};
+            for (unsigned i = 0; i < 2; ++i) {
+                const vr::ControllerPose& grip = controllers[i].grip;
+                hands[i].tracked = grip.active && grip.position_valid && grip.orientation_valid &&
+                                   grip.position_tracked && grip.orientation_tracked && controllers[i].squeeze.active;
+                hands[i].squeeze = controllers[i].squeeze.value;
+                if (hands[i].tracked) {
+                    const vr::Pose pose = {{grip.pose.position.x, grip.pose.position.y, grip.pose.position.z},
+                                           {grip.pose.orientation.x, grip.pose.orientation.y, grip.pose.orientation.z, grip.pose.orientation.w}};
+                    const md_float4x4_t relative = reference_inv * vr::pose_matrix(pose, units_per_meter);
+                    hands[i].pose.position = {relative.col[3].x, relative.col[3].y, relative.col[3].z};
+                    hands[i].pose.orientation = md_quat_from_float4x4(relative);
+                }
+            }
+            vr::grab_update(&xr_render_state.grab, hands, units_per_meter);
+        }
+
+        const vr::ControllerPose& aim = controllers[1].aim;
+        if (aim.active && aim.position_valid && aim.orientation_valid && aim.position_tracked && aim.orientation_tracked) {
+            const vr::Pose pose = {{aim.pose.position.x, aim.pose.position.y, aim.pose.position.z},
+                                   {aim.pose.orientation.x, aim.pose.orientation.y, aim.pose.orientation.z, aim.pose.orientation.w}};
+            const md_float4x4_t controller = reference_inv * vr::pose_matrix(pose, units_per_meter);
+            const md_float4x4_t reference_to_world = md_float4x4_inverse(
+                xr_render_state.grab.transform * camera_world_to_view_matrix(state->view.camera) * state->mold.unitcell_transform);
+            const md_float4_t start = reference_to_world * controller * md_float4_set(0, 0, 0, 1);
+            const md_float4_t end = reference_to_world * controller * md_float4_set(0, 0, -5.0f * units_per_meter, 1);
+            xr_render_state.ray_start = {start.x, start.y, start.z};
+            xr_render_state.ray_end = {end.x, end.y, end.z};
+            xr_render_state.ray_visible = true;
+            const vr::ControllerFloat& trigger = controllers[1].trigger;
+            if (vr::trigger_update(&xr_render_state.trigger, trigger.active, trigger.value)) {
+                xr_pick_controller(frame, controller);
+            }
+        } else {
+            xr_render_state.trigger = {};
+        }
+    } else {
+        vr::grab_release(&xr_render_state.grab);
+        xr_render_state.trigger = {};
+    }
+
+    const vr::ControllerStick& stick = controllers[1].thumbstick;
+    const int steps = vr::scrub_update(&xr_render_state.scrub, stick.active, stick.x, state->app.timing.delta_s);
+    if (steps && !screenshot_pending(state)) {
+        const size_t count = run_num_frames(state);
+        if (count > 1) {
+            if (state->animation.mode == PlaybackMode::Playing) {
+                state->animation.mode = PlaybackMode::Stopped;
+                state->mold.dirty_gpu_buffers |= MolBit_ClearVelocity;
+            }
+            state->animation.frame = MD_CLAMP(state->animation.frame + steps, 0.0, (double)(count - 1));
+        }
+    }
+}
 
 static bool xr_render_eye(const vr::Eye& view, unsigned index, void* user) {
     auto& frame = *static_cast<XrFrameData*>(user);
@@ -8169,14 +8356,15 @@ static bool xr_render_eye(const vr::Eye& view, unsigned index, void* user) {
         state->view.mode = CameraMode::Perspective;
 
         constexpr float units_per_meter = 50.0f;
-        const float near_plane = 0.05f * units_per_meter;
-        const float far_plane = MD_MAX(state->view.camera.far_plane, near_plane + 1.0f);
+        const float scale = xr_render_state.grab.scale;
+        const float near_plane = 0.05f * units_per_meter / scale;
+        const float far_plane = MD_MAX(state->view.camera.far_plane, 0.05f * units_per_meter + 1.0f) / scale;
         const vr::Pose pose = {{view.position[0], view.position[1], view.position[2]},
                                {view.orientation[0], view.orientation[1], view.orientation[2], view.orientation[3]}};
         const vr::Fov fov = {view.angle_left, view.angle_right, view.angle_up, view.angle_down};
         ViewParam param = {};
-        param.matrix.curr.view = vr::eye_view(pose, xr_render_state.reference, units_per_meter,
-            camera_world_to_view_matrix(state->view.camera) * state->mold.unitcell_transform);
+        param.matrix.curr.view = vr::unscale_view(vr::eye_view(pose, xr_render_state.reference, units_per_meter,
+            xr_render_state.grab.transform * camera_world_to_view_matrix(state->view.camera) * state->mold.unitcell_transform), scale);
         param.matrix.curr.proj = vr::eye_projection(fov, near_plane, far_plane);
         param.matrix.curr.proj_no_jitter = param.matrix.curr.proj;
         param.matrix.inv.view = md_float4x4_inverse(param.matrix.curr.view);
@@ -8258,7 +8446,7 @@ static void xr_render(ApplicationState* state) {
     IsoMeshSurfaces meshes;
     iso_mesh_surfaces_update(&meshes, state);
     XrFrameData data = {state, &meshes};
-    if (!vr::frame(xr_render_eye, &data)) xr_shutdown(state);
+    if (!vr::frame(xr_render_eye, xr_process_input, &data)) xr_shutdown(state);
 }
 #endif
 

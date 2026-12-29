@@ -3,6 +3,7 @@
 #include <gfx/camera_utils.h>
 #include <gfx/camera.h>
 #include <vr/xr_math.h>
+#include <vr/xr_controls.h>
 
 #include <core/md_vec_math.h>
 
@@ -89,6 +90,109 @@ UTEST(viamd_camera, xr_mirror_preserves_aspect_ratio_and_centers) {
     EXPECT_EQ(400U, landscape.height);
     EXPECT_EQ(0U, vr::fit_mirror(viewport, 0, 1000).width);
     EXPECT_EQ(1U, vr::fit_mirror({0, 0, 1, 1}, 1, 1000).width);
+}
+
+UTEST(viamd_camera, xr_one_hand_grab_moves_and_rotates_without_jumps) {
+    vr::GrabState grab = {};
+    vr::GrabHand hands[2] = {};
+    hands[0].tracked = true;
+    hands[0].squeeze = 1.0f;
+    hands[0].pose.orientation = md_quat_ident();
+    vr::grab_update(&grab, hands, 1.0f);
+    hands[0].pose.position = {2, 0, 0};
+    hands[0].pose.orientation = md_quat_axis_angle(md_float3_set(0, 0, 1), 1.5707963268f);
+    vr::grab_update(&grab, hands, 1.0f);
+    md_float4_t point = grab.transform * md_float4_set(1, 0, 0, 1);
+    EXPECT_NEAR(2.0f, point.x, 0.0001f);
+    EXPECT_NEAR(1.0f, point.y, 0.0001f);
+
+    hands[0].tracked = false;
+    vr::grab_update(&grab, hands, 1.0f);
+    hands[0].tracked = true;
+    hands[0].pose.position = {20, 0, 0};
+    vr::grab_update(&grab, hands, 1.0f);
+    point = grab.transform * md_float4_set(1, 0, 0, 1);
+    EXPECT_NEAR(2.0f, point.x, 0.0001f);
+    EXPECT_NEAR(1.0f, point.y, 0.0001f);
+}
+
+UTEST(viamd_camera, xr_two_hand_grab_scales_rotates_and_reanchors) {
+    vr::GrabState grab = {};
+    vr::GrabHand hands[2] = {};
+    for (auto& hand : hands) {
+        hand.tracked = true;
+        hand.squeeze = 1.0f;
+        hand.pose.orientation = md_quat_ident();
+    }
+    hands[0].pose.position = {-1, 0, 0};
+    hands[1].pose.position = {1, 0, 0};
+    vr::grab_update(&grab, hands, 1.0f);
+    hands[0].pose.position = {1, -2, 0};
+    hands[1].pose.position = {1, 2, 0};
+    vr::grab_update(&grab, hands, 1.0f);
+    md_float4_t point = grab.transform * md_float4_set(1, 0, 0, 1);
+    EXPECT_NEAR(1.0f, point.x, 0.0001f);
+    EXPECT_NEAR(2.0f, point.y, 0.0001f);
+    EXPECT_NEAR(2.0f, grab.scale, 0.0001f);
+
+    hands[1].squeeze = 0.0f;
+    vr::grab_update(&grab, hands, 1.0f);
+    point = grab.transform * md_float4_set(1, 0, 0, 1);
+    EXPECT_NEAR(1.0f, point.x, 0.0001f);
+    EXPECT_NEAR(2.0f, point.y, 0.0001f);
+}
+
+UTEST(viamd_camera, xr_unscaled_view_preserves_projection_and_world_radii) {
+    const float scale = 2.5f;
+    const md_float4x4_t view = md_float4x4_translate(3, -2, -20) * md_float4x4_scale_f(scale);
+    const md_float4x4_t rigid = vr::unscale_view(view, scale);
+    EXPECT_NEAR(1.0f, md_float3_length(md_float3_from_float4(rigid.col[0])), 0.0001f);
+    const md_float4_t point = md_float4_set(1, 2, 0, 1);
+    const md_float4_t a = md_float4x4_persp(1.0f, 1.0f, 2.5f, 1000.0f) * view * point;
+    const md_float4_t b = md_float4x4_persp(1.0f, 1.0f, 2.5f / scale, 1000.0f / scale) * rigid * point;
+    EXPECT_NEAR(a.x / a.w, b.x / b.w, 0.0001f);
+    EXPECT_NEAR(a.y / a.w, b.y / b.w, 0.0001f);
+    EXPECT_NEAR(a.z / a.w, b.z / b.w, 0.0001f);
+}
+
+UTEST(viamd_camera, xr_two_hand_grab_handles_opposite_directions_and_limits_scale) {
+    vr::GrabState grab = {};
+    vr::GrabHand hands[2] = {};
+    for (auto& hand : hands) {
+        hand.tracked = true;
+        hand.squeeze = 1.0f;
+        hand.pose.orientation = md_quat_ident();
+    }
+    hands[0].pose.position = {-1, 0, 0};
+    hands[1].pose.position = {1, 0, 0};
+    vr::grab_update(&grab, hands, 1.0f);
+    hands[0].pose.position = {100, 0, 0};
+    hands[1].pose.position = {-100, 0, 0};
+    vr::grab_update(&grab, hands, 1.0f);
+    const md_float4_t point = grab.transform * md_float4_set(1, 0, 0, 1);
+    EXPECT_NEAR(20.0f, grab.scale, 0.0001f);
+    EXPECT_NEAR(-20.0f, point.x, 0.0001f);
+    EXPECT_NEAR(0.0f, point.y, 0.0001f);
+}
+
+UTEST(viamd_camera, xr_trigger_requires_release_and_rearms_after_tracking_loss) {
+    vr::TriggerState trigger = {};
+    EXPECT_FALSE(vr::trigger_update(&trigger, true, 1.0f));
+    EXPECT_FALSE(vr::trigger_update(&trigger, true, 0.0f));
+    EXPECT_TRUE(vr::trigger_update(&trigger, true, 0.8f));
+    EXPECT_FALSE(vr::trigger_update(&trigger, true, 1.0f));
+    EXPECT_FALSE(vr::trigger_update(&trigger, false, 0.0f));
+    EXPECT_FALSE(vr::trigger_update(&trigger, true, 1.0f));
+}
+
+UTEST(viamd_camera, xr_thumbstick_scrub_repeats_and_releases) {
+    vr::ScrubState scrub = {};
+    EXPECT_EQ(0, vr::scrub_update(&scrub, true, 0.5f, 0.02f));
+    EXPECT_EQ(1, vr::scrub_update(&scrub, true, 0.9f, 0.02f));
+    EXPECT_EQ(0, vr::scrub_update(&scrub, true, 0.9f, 0.1f));
+    EXPECT_EQ(1, vr::scrub_update(&scrub, true, 0.9f, 0.05f));
+    EXPECT_EQ(-1, vr::scrub_update(&scrub, true, -0.9f, 0.02f));
+    EXPECT_EQ(0, vr::scrub_update(&scrub, false, -0.9f, 0.02f));
 }
 
 UTEST(viamd_camera, view_and_world_transforms_are_inverses) {

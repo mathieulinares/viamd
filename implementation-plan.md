@@ -15,10 +15,21 @@ The optional OpenXR build, stereo scene, and letterboxed desktop mirror are
 implemented experimentally. Desktop and OpenXR builds and camera tests pass;
 a simulated Monado headset submitted distinct stereo images with OpenXR
 validation enabled. Runtime-loss fallback was also tested with the simulator.
+Simulated stereo images were checked for a protein cartoon, a small molecule,
+and a coarse-grained membrane. The `nucleotides.gro` test fixture rendered
+blank in both the desktop render and headset during the VR session, so it
+remains unresolved.
+
+Controller action bindings and pose sampling are in place. Input is cleared on
+focus loss or inactive actions, and pose validity and tracking are exposed
+separately. Grips move, rotate and scale the molecular view; the right trigger
+selects opaque representations, the right thumbstick steps through frames,
+and right A resets the view. Simulated input has exercised these controls;
+Quest controller behavior remains unverified.
 
 Milestone one is not yet accepted: Quest/WiVRn hardware, tracking, color,
 comfort, performance, and representative complex scenes still need testing.
-Controllers, spatial UI, and the USB helper remain future work.
+Spatial UI, its X/Y controls, and the USB helper remain future work.
 
 ## 1. Establish the development environment
 
