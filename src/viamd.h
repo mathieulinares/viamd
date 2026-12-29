@@ -3161,7 +3161,7 @@ struct InteractionSurfaceHitArgs {
     uint32_t width;
     uint32_t height;
     const md_float4x4_t& clip_to_world;
-    float pixel_scale = 1.0f;   // the fbo's pixels per framebuffer pixel: the render scale, where it is upscaled
+    md_float2_t pixel_scale = {1.0f, 1.0f};   // the fbo's pixels per framebuffer pixel
 };
 
 bool interaction_surface_hit_extract(PickingHit* out_hit, const InteractionSurfaceState& state, const InteractionSurfaceHitArgs& args);

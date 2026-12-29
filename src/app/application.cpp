@@ -572,6 +572,8 @@ int input_waiting() {
 
 void swap_buffers(Context* ctx) { glfwSwapBuffers((GLFWwindow*)ctx->window.ptr); }
 
+void set_swap_interval(int interval) { glfwSwapInterval(interval); }
+
 bool file_dialog(char* str_buf, size_t str_cap, FileDialogFlag flags, md_str_t filter) {    
     md_temp_scope_t temp = md_temp_begin();
     nfdu8char_t* out_path = NULL;

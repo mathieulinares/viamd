@@ -49,6 +49,7 @@ void shutdown(Context* ctx);
 void update(Context* ctx);
 void render_imgui(Context* ctx);
 void swap_buffers(Context* ctx);
+void set_swap_interval(int interval);
 
 // What input has come since the last update, which the next one takes in: for work within a frame that is to make way for it
 enum Input_ {

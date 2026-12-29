@@ -63,6 +63,11 @@
 #include <color_utils.h>
 #include <image.h>
 
+#if VIAMD_ENABLE_OPENXR
+#include <vr/xr_context.h>
+#include <vr/xr_math.h>
+#endif
+
 #include <imgui.h>
 #include <imgui_internal.h>
 
@@ -445,6 +450,12 @@ static ViewPixels view_pixels(const ApplicationState* state) {
 
 static void render(ApplicationState* state);
 
+#if VIAMD_ENABLE_OPENXR
+static bool xr_initialize(ApplicationState* state);
+static void xr_shutdown(ApplicationState* state);
+static void xr_poll(ApplicationState* state);
+#endif
+
 static void draw_representations_opaque(ApplicationState* state);
 static float isoline_px_per_point(const ApplicationState* state);
 // The marks of the selected and highlighted atoms into the marks target (md_gl_marks_begin), unjittered
@@ -457,6 +468,31 @@ struct IsoMeshSurfaces {
     uint64_t colors_hash = 0;   // of what they are coloured by, which they do not show themselves
 };
 static void iso_mesh_surfaces_update(IsoMeshSurfaces* out, ApplicationState* state);
+
+#if VIAMD_ENABLE_OPENXR
+struct XrEyeRender {
+    md_gl_gbuffer_t gbuffer = {};
+    md_gl_marks_t marks = {};
+    decltype(ApplicationState::image) image = {};
+    md_gl_post_t* post = nullptr;
+    isomesh::Target iso_target = {};
+    bool iso_converged = true;
+    ViewParam previous = {};
+    bool previous_valid = false;
+};
+
+static struct {
+    bool active = false;
+    bool reference_valid = false;
+    uint64_t reference_generation = 0;
+    vr::Pose reference = {};
+    XrEyeRender eyes[2];
+    uint32_t mirror_texture = 0;
+    uint32_t mirror_fbo = 0;
+    uint32_t mirror_width = 0, mirror_height = 0;
+    bool mirror_valid = false;
+} xr_render_state;
+#endif
 
 // How many samples of a frame while the view moves (RAY_TRACING_PACES_MOVING), adapted to the time it takes (ray_tracing_pace)
 struct RayTracingPace {
@@ -669,6 +705,11 @@ static void modify_selection(ApplicationState* state, md_bitset_t atom_mask, Sel
 }
 
 int main(int argc, char** argv) {
+    bool xr_requested = false;
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--vr") == 0) xr_requested = true;
+    }
+
 #if MD_DEBUG
     persistent_alloc = md_tracking_allocator_create(md_get_heap_allocator());
 #elif MD_RELEASE
@@ -919,6 +960,12 @@ int main(int argc, char** argv) {
 
     ImGui::init_theme();
 
+#if VIAMD_ENABLE_OPENXR
+    if (xr_requested) xr_initialize(&state);
+#else
+    if (xr_requested) VIAMD_LOG_ERROR("OpenXR support is not enabled in this build; continuing in desktop mode");
+#endif
+
     state.editor.SetLanguage(script_editor::language(state.script.language));
     state.editor.SetPalette(TextEditor::GetDarkPalette());
     state.editor.SetInsertSpacesOnTabs(true);
@@ -932,6 +979,7 @@ int main(int argc, char** argv) {
         // So anything here which is a file path is assumed to be a file to load
         size_t num_files = 0;
         for (int i = 1; i < argc; ++i) {
+            if (strcmp(argv[i], "--vr") == 0) continue;
             md_str_t path = md_str_from_cstr(argv[i]);
             if (md_path_is_valid(path)) {
                 file_queue_push(&state.file_queue, path);
@@ -972,6 +1020,9 @@ int main(int argc, char** argv) {
         profiler::frame_begin();
         PUSH_GPU_SECTION("Start");
         application::update(&state.app);
+#if VIAMD_ENABLE_OPENXR
+        xr_poll(&state);
+#endif
         
         // First, so that windows dock into it. What they leave free is the main view (view.screen_pos)
         {
@@ -1045,15 +1096,58 @@ int main(int argc, char** argv) {
         // Over the main view, where the docked windows leave it (view.screen_pos)
         ImGui::BeginCanvas("Main interaction window", ImRect(vec_cast(state.view.screen_pos), vec_cast(state.view.screen_pos + state.view.screen_size)), true);
         ImVec2 view_size = ImGui::GetContentRegionAvail();
+#if VIAMD_ENABLE_OPENXR
+        const bool xr_mirroring = xr_render_state.active && xr_render_state.mirror_valid && xr_render_state.eyes[0].previous_valid;
+#else
+        constexpr bool xr_mirroring = false;
+#endif
         // The planes of the representations first (es_planes.h): while the mouse is theirs, the view neither turns nor picks
-        const bool planes_capture = es_planes_gizmo(&state, state.view.screen_pos, state.view.screen_size);
+        const bool planes_capture = !xr_mirroring && es_planes_gizmo(&state, state.view.screen_pos, state.view.screen_size);
         if (planes_capture) ImGui::BeginDisabled();
         InteractionSurfaceState surface_state = interaction_surface(interaction_surface_main, vec_cast(view_size));
         if (planes_capture) ImGui::EndDisabled();
         ImGui::EndCanvas();
 
-        const md_float4x4_t clip_to_world = camera_view_to_world_matrix(state.view.camera) * state.view.param.matrix.inv.proj;
-        const md_float4x4_t world_to_clip = state.view.param.matrix.curr.proj * state.view.param.matrix.curr.view;
+        float picking_view_width = (float)view_pixels(&state).width;
+#if VIAMD_ENABLE_OPENXR
+        float picking_view_height = 0.0f;
+        if (xr_mirroring) {
+            const ViewPixels viewport = view_pixels(&state);
+            const vr::Rect mirror = vr::fit_mirror({viewport.x, viewport.y, viewport.width, viewport.height},
+                                                   xr_render_state.mirror_width, xr_render_state.mirror_height);
+            const ImVec2 scale = ImGui::GetIO().DisplayFramebufferScale;
+            const md_float2_t offset = {
+                (float)(mirror.x - viewport.x) / scale.x,
+                (float)(viewport.y + (int)viewport.height - mirror.y - (int)mirror.height) / scale.y,
+            };
+            const md_float2_t size = {(float)mirror.width / scale.x, (float)mirror.height / scale.y};
+            surface_state.mouse_local = surface_state.mouse_local - offset;
+            surface_state.region_min = surface_state.region_min - offset;
+            surface_state.region_max = surface_state.region_max - offset;
+            surface_state.region_min.x = MD_CLAMP(surface_state.region_min.x, 0.0f, size.x);
+            surface_state.region_min.y = MD_CLAMP(surface_state.region_min.y, 0.0f, size.y);
+            surface_state.region_max.x = MD_CLAMP(surface_state.region_max.x, 0.0f, size.x);
+            surface_state.region_max.y = MD_CLAMP(surface_state.region_max.y, 0.0f, size.y);
+            surface_state.surface_size = size;
+            surface_state.hovered = surface_state.hovered && size.x > 0 && size.y > 0 &&
+                surface_state.mouse_local.x >= 0 && surface_state.mouse_local.x < size.x &&
+                surface_state.mouse_local.y >= 0 && surface_state.mouse_local.y < size.y;
+            picking_view_width = (float)mirror.width;
+            picking_view_height = (float)mirror.height;
+        }
+#endif
+
+        md_float4x4_t clip_to_world = camera_view_to_world_matrix(state.view.camera) * state.view.param.matrix.inv.proj;
+        md_float4x4_t world_to_clip = state.view.param.matrix.curr.proj * state.view.param.matrix.curr.view;
+        const md_gl_gbuffer_t* picking_gbuffer = &state.gbuffer;
+#if VIAMD_ENABLE_OPENXR
+        if (xr_mirroring) {
+            const ViewParam& eye = xr_render_state.eyes[0].previous;
+            clip_to_world = eye.matrix.inv.view * eye.matrix.inv.proj;
+            world_to_clip = eye.matrix.curr.proj * eye.matrix.curr.view;
+            picking_gbuffer = &xr_render_state.eyes[0].gbuffer;
+        }
+#endif
 
         PickingHit hit = {};
 
@@ -1061,11 +1155,17 @@ int main(int argc, char** argv) {
             InteractionSurfaceHitArgs args = {
                 .picking_surface = &state.picking_surface,
                 .picking_handler = state.picking_handler,
-                .fbo = state.gbuffer.fbo,
-                .width = (uint32_t)state.gbuffer.width,
-                .height = (uint32_t)state.gbuffer.height,
+                .fbo = picking_gbuffer->fbo,
+                .width = (uint32_t)picking_gbuffer->width,
+                .height = (uint32_t)picking_gbuffer->height,
                 .clip_to_world = clip_to_world,
-                .pixel_scale = (float)state.gbuffer.width / (float)MD_MAX(view_pixels(&state).width, 1u),
+                .pixel_scale = {
+                    (float)picking_gbuffer->width / MD_MAX(picking_view_width, 1.0f),
+#if VIAMD_ENABLE_OPENXR
+                    xr_mirroring ? (float)picking_gbuffer->height / MD_MAX(picking_view_height, 1.0f) :
+#endif
+                    (float)picking_gbuffer->width / MD_MAX(picking_view_width, 1.0f),
+                },
             };
 
             interaction_surface_hit_extract(&hit, surface_state, args);
@@ -1750,6 +1850,10 @@ int main(int argc, char** argv) {
     series_cache_free(&state);
 
     viamd::event_system_broadcast_event(viamd::EventType_ViamdShutdown);
+
+#if VIAMD_ENABLE_OPENXR
+    xr_shutdown(&state);
+#endif
 
     // shutdown subsystems
     es_planes_shutdown();
@@ -7910,11 +8014,12 @@ static raytrace::Light trace_light(ApplicationState* state, const IsoMeshSurface
 #include "raytrace_measure.inl"
 
 // The image of the scene: the G-buffer, made into the image kept (image) by post-processing, which render() presents
-static void render_scene(ApplicationState* state) {
-    update_view_param(state);
-    IsoMeshSurfaces iso_meshes;
-    iso_mesh_surfaces_update(&iso_meshes, state);
-    ray_tracing.follows = ray_tracing_follow(state, iso_meshes);
+static void render_scene(ApplicationState* state, const IsoMeshSurfaces* shared_meshes = nullptr, bool xr_view = false) {
+    if (!xr_view) update_view_param(state);
+    IsoMeshSurfaces own_meshes;
+    if (!shared_meshes) iso_mesh_surfaces_update(&own_meshes, state);
+    const IsoMeshSurfaces& iso_meshes = shared_meshes ? *shared_meshes : own_meshes;
+    if (!xr_view) ray_tracing.follows = ray_tracing_follow(state, iso_meshes);
 
     PUSH_GPU_SECTION("G-Buffer fill")
     md_gl_gbuffer_begin(&state->gbuffer);
@@ -7940,9 +8045,12 @@ static void render_scene(ApplicationState* state) {
     const uint32_t radiance_depth = distances ? md_gl_gbuffer_radiance_depth(&state->gbuffer) : 0;
     const bool radiance_written = draw_representations_transparent(state, iso_meshes, radiance_depth);
 
-    ray_tracing.traced = measure_trace(state, iso_meshes);
-    state->render.traced = ray_tracing.traced.done;
-    if (radiance_written) raytrace::shade_layers(ray_tracing.traced, state->gbuffer.radiance);
+    const raytrace::Light light = xr_view ? raytrace::Light{} : measure_trace(state, iso_meshes);
+    if (!xr_view) {
+        ray_tracing.traced = light;
+        state->render.traced = light.done;
+        if (radiance_written) raytrace::shade_layers(light, state->gbuffer.radiance);
+    }
     viamd::event_system_broadcast_event(viamd::EventType_ViamdRenderTransparent, viamd::EventPayloadType_ApplicationState, state);
 
     PUSH_GPU_SECTION("Overlay")
@@ -7958,7 +8066,7 @@ static void render_scene(ApplicationState* state) {
         .camera   = gl_camera(state->view.param),
         .radiance = radiance_written ? state->gbuffer.radiance : 0,
         .radiance_depth = radiance_depth,
-        .traced   = {.light = ray_tracing.traced.light, .visibility = ray_tracing.traced.visibility},
+        .traced   = {.light = light.light, .visibility = light.visibility},
     };
     const md_gl_post_settings_t settings = main_view_settings(state);
 
@@ -7968,6 +8076,191 @@ static void render_scene(ApplicationState* state) {
     md_gl_post_process(state->gl.post, &input, &settings);
     POP_GPU_SECTION()
 }
+
+#if VIAMD_ENABLE_OPENXR
+static bool xr_initialize(ApplicationState* state) {
+    if (!vr::initialize(state->app.window.ptr)) {
+        VIAMD_LOG_ERROR("OpenXR initialization failed; continuing in desktop mode");
+        return false;
+    }
+    xr_render_state.active = true;
+    VIAMD_LOG_INFO("OpenXR enabled: temporal anti-aliasing, depth of field, and ray-traced lighting are disabled in the headset");
+    return true;
+}
+
+static void xr_shutdown(ApplicationState* state) {
+    if (!xr_render_state.active) return;
+    for (XrEyeRender& eye : xr_render_state.eyes) {
+        md_gl_gbuffer_free(&eye.gbuffer);
+        md_gl_marks_free(&eye.marks);
+        if (eye.image.fbo) glDeleteFramebuffers(1, &eye.image.fbo);
+        if (eye.image.tex) glDeleteTextures(1, &eye.image.tex);
+        if (eye.post) md_gl_post_destroy(eye.post);
+        isomesh::target_free(&eye.iso_target);
+    }
+    if (xr_render_state.mirror_fbo) glDeleteFramebuffers(1, &xr_render_state.mirror_fbo);
+    if (xr_render_state.mirror_texture) glDeleteTextures(1, &xr_render_state.mirror_texture);
+    vr::shutdown();
+    xr_render_state = {};
+    application::set_swap_interval(state->app.window.vsync ? 1 : 0);
+}
+
+static void xr_poll(ApplicationState* state) {
+    if (!xr_render_state.active) return;
+    const bool was_running = vr::running();
+    if (!vr::poll_events()) {
+        xr_shutdown(state);
+        return;
+    }
+    if (vr::running()) {
+        application::set_swap_interval(0);
+    } else if (was_running) {
+        xr_render_state.mirror_valid = false;
+        xr_render_state.reference_valid = false;
+        application::set_swap_interval(state->app.window.vsync ? 1 : 0);
+    }
+}
+
+struct XrFrameData {
+    ApplicationState* state;
+    const IsoMeshSurfaces* meshes;
+};
+
+static bool xr_render_eye(const vr::Eye& view, unsigned index, void* user) {
+    auto& frame = *static_cast<XrFrameData*>(user);
+    ApplicationState* state = frame.state;
+    XrEyeRender& eye = xr_render_state.eyes[index];
+    if (!xr_render_state.reference_valid || xr_render_state.reference_generation != view.reference_generation) {
+        xr_render_state.reference.position = {view.reference_position[0], view.reference_position[1], view.reference_position[2]};
+        xr_render_state.reference.orientation = {view.reference_orientation[0], view.reference_orientation[1],
+                                                 view.reference_orientation[2], view.reference_orientation[3]};
+        xr_render_state.reference_generation = view.reference_generation;
+        xr_render_state.reference_valid = true;
+        for (XrEyeRender& render_eye : xr_render_state.eyes) render_eye.previous_valid = false;
+    }
+    if (!eye.post) {
+        eye.post = md_gl_post_create();
+        if (!eye.post) {
+            VIAMD_LOG_ERROR("OpenXR: could not create eye post-processing state");
+            return false;
+        }
+    }
+
+    const auto saved_param = state->view.param;
+    const auto saved_mode = state->view.mode;
+    const auto saved_visuals = state->visuals;
+    const auto saved_screenshot = state->screenshot;
+    const auto saved_render = state->render;
+    std::swap(state->gbuffer, eye.gbuffer);
+    std::swap(state->marks, eye.marks);
+    std::swap(state->image, eye.image);
+    std::swap(state->gl.post, eye.post);
+    std::swap(iso_mesh_target, eye.iso_target);
+    std::swap(iso_mesh_converged, eye.iso_converged);
+
+    bool ok = md_gl_gbuffer_resize(&state->gbuffer, (int)view.width, (int)view.height) &&
+              md_gl_marks_resize(&state->marks, (int)view.width, (int)view.height);
+    if (ok) {
+        image_resize(state, (int)view.width, (int)view.height);
+        state->visuals.anti_aliasing.enabled = false;
+        state->visuals.ray_tracing.enabled = false;
+        state->visuals.dof.enabled = false;
+        state->screenshot.path_to_file = {};
+        state->view.mode = CameraMode::Perspective;
+
+        constexpr float units_per_meter = 50.0f;
+        const float near_plane = 0.05f * units_per_meter;
+        const float far_plane = MD_MAX(state->view.camera.far_plane, near_plane + 1.0f);
+        const vr::Pose pose = {{view.position[0], view.position[1], view.position[2]},
+                               {view.orientation[0], view.orientation[1], view.orientation[2], view.orientation[3]}};
+        const vr::Fov fov = {view.angle_left, view.angle_right, view.angle_up, view.angle_down};
+        ViewParam param = {};
+        param.matrix.curr.view = vr::eye_view(pose, xr_render_state.reference, units_per_meter,
+            camera_world_to_view_matrix(state->view.camera) * state->mold.unitcell_transform);
+        param.matrix.curr.proj = vr::eye_projection(fov, near_plane, far_plane);
+        param.matrix.curr.proj_no_jitter = param.matrix.curr.proj;
+        param.matrix.inv.view = md_float4x4_inverse(param.matrix.curr.view);
+        param.matrix.inv.proj = md_float4x4_inverse(param.matrix.curr.proj);
+        param.matrix.curr.norm = md_float4x4_transpose(param.matrix.inv.view);
+        param.matrix.prev = eye.previous_valid ? eye.previous.matrix.curr : param.matrix.curr;
+        param.matrix.layers_proj = param.matrix.curr.proj;
+        param.clip_planes = {near_plane, far_plane};
+        param.resolution = {(float)view.width, (float)view.height};
+        param.fov_y = view.angle_up - view.angle_down;
+        state->view.param = param;
+
+        render_scene(state, frame.meshes, true);
+        eye.previous = param;
+        eye.previous_valid = true;
+
+        const bool draw_marks = !md_bitmask_empty(&state->selection.selection_mask) ||
+                                !md_bitmask_empty(&state->selection.highlight_mask);
+        md_gl_marks_style_t style = {};
+        if (draw_marks) {
+            md_gl_marks_begin(&state->marks, &state->gbuffer);
+            draw_representations_marks(state);
+            md_gl_marks_end();
+            style = marks_style(*state, 1.0f, 1);
+        }
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, view.framebuffer);
+        glDrawBuffer(GL_COLOR_ATTACHMENT0);
+        glViewport(0, 0, (int)view.width, (int)view.height);
+        const GLboolean framebuffer_srgb = glIsEnabled(GL_FRAMEBUFFER_SRGB);
+        glDisable(GL_FRAMEBUFFER_SRGB);
+        md_gl_post_present(state->gl.post, state->image.tex, draw_marks ? &state->marks : nullptr, &style, nullptr);
+        if (framebuffer_srgb) glEnable(GL_FRAMEBUFFER_SRGB);
+
+        if (index == 0) {
+            if (!xr_render_state.mirror_texture) glGenTextures(1, &xr_render_state.mirror_texture);
+            if (!xr_render_state.mirror_fbo) glGenFramebuffers(1, &xr_render_state.mirror_fbo);
+            glBindTexture(GL_TEXTURE_2D, xr_render_state.mirror_texture);
+            if (xr_render_state.mirror_width != view.width || xr_render_state.mirror_height != view.height) {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (int)view.width, (int)view.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                xr_render_state.mirror_width = view.width;
+                xr_render_state.mirror_height = view.height;
+            }
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, view.framebuffer);
+            glReadBuffer(GL_COLOR_ATTACHMENT0);
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, (int)view.width, (int)view.height);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, xr_render_state.mirror_fbo);
+            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, xr_render_state.mirror_texture, 0);
+            xr_render_state.mirror_valid = glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+            if (!xr_render_state.mirror_valid) {
+                VIAMD_LOG_ERROR("OpenXR: desktop mirror framebuffer is incomplete");
+                ok = false;
+            }
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+            glBindTexture(GL_TEXTURE_2D, 0);
+        }
+    } else {
+        VIAMD_LOG_ERROR("OpenXR: could not allocate eye render targets");
+    }
+
+    std::swap(iso_mesh_converged, eye.iso_converged);
+    std::swap(iso_mesh_target, eye.iso_target);
+    std::swap(state->gl.post, eye.post);
+    std::swap(state->image, eye.image);
+    std::swap(state->marks, eye.marks);
+    std::swap(state->gbuffer, eye.gbuffer);
+    state->view.param = saved_param;
+    state->view.mode = saved_mode;
+    state->visuals = saved_visuals;
+    state->screenshot = saved_screenshot;
+    state->render = saved_render;
+    return ok;
+}
+
+static void xr_render(ApplicationState* state) {
+    xr_render_state.mirror_valid = false;
+    if (!xr_render_state.active || !vr::running()) return;
+    IsoMeshSurfaces meshes;
+    iso_mesh_surfaces_update(&meshes, state);
+    XrFrameData data = {state, &meshes};
+    if (!vr::frame(xr_render_eye, &data)) xr_shutdown(state);
+}
+#endif
 
 // The mean of the views through the lens in the place of the image kept
 static void lens_show(ApplicationState* state) {
@@ -8139,6 +8432,10 @@ static void render(ApplicationState* state) {
         lazy.marks_key = 0;
     }
 
+#if VIAMD_ENABLE_OPENXR
+    xr_render(state);
+#endif
+
     // The image kept, the marks over it, into the framebuffer bound, over its viewport
     auto present = [&]() {
         PUSH_GPU_SECTION("Present")
@@ -8177,10 +8474,29 @@ static void render(ApplicationState* state) {
     glClearColor(last_clear[0], last_clear[1], last_clear[2], last_clear[3]);
     if (!offscreen) {
         glViewport(vpx.x, vpx.y, vpx.width, vpx.height);
-        present();
+#if VIAMD_ENABLE_OPENXR
+        if (xr_render_state.mirror_valid) {
+            const vr::Rect mirror = vr::fit_mirror({vpx.x, vpx.y, vpx.width, vpx.height},
+                                                   xr_render_state.mirror_width, xr_render_state.mirror_height);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, xr_render_state.mirror_fbo);
+            glReadBuffer(GL_COLOR_ATTACHMENT0);
+            glBlitFramebuffer(0, 0, (int)xr_render_state.mirror_width, (int)xr_render_state.mirror_height,
+                              mirror.x, mirror.y, mirror.x + (int)mirror.width, mirror.y + (int)mirror.height,
+                              GL_COLOR_BUFFER_BIT, GL_LINEAR);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, 0);
+        } else
+#endif
+        {
+            present();
+        }
         // The planes' outlines over it, behind what of the scene is in front of them (es_planes.h)
-        es_planes_draw_outlines(state->gbuffer.depth, state->gbuffer.width, state->gbuffer.height,
-                                vpx.x, vpx.y, (int)vpx.width, (int)vpx.height, ImGui::GetIO().DisplayFramebufferScale.x);
+#if VIAMD_ENABLE_OPENXR
+        if (!xr_render_state.mirror_valid)
+#endif
+        {
+            es_planes_draw_outlines(state->gbuffer.depth, state->gbuffer.width, state->gbuffer.height,
+                                    vpx.x, vpx.y, (int)vpx.width, (int)vpx.height, ImGui::GetIO().DisplayFramebufferScale.x);
+        }
         glViewport(0, 0, state->app.framebuffer.width, state->app.framebuffer.height);
     } else {
         const uint32_t total = MD_MAX(settle_frames(state), 1u);

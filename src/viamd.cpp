@@ -6666,7 +6666,7 @@ InteractionSurfaceState interaction_surface(InteractionSurfaceID id, const md_fl
 bool interaction_surface_hit_extract(PickingHit* out_hit, const InteractionSurfaceState& state, const InteractionSurfaceHitArgs& args) {
     MD_ASSERT(out_hit);
     if (state.hovered && args.fbo && args.width && args.height) {
-        const ImVec2 local_coord = ImVec2(state.mouse_local.x, state.surface_size.y - state.mouse_local.y) * ImGui::GetIO().DisplayFramebufferScale * args.pixel_scale;
+        const ImVec2 local_coord = ImVec2(state.mouse_local.x, state.surface_size.y - state.mouse_local.y) * ImGui::GetIO().DisplayFramebufferScale * ImVec2(args.pixel_scale.x, args.pixel_scale.y);
 
         PickingReadbackRequest request = {
             .fbo = args.fbo,

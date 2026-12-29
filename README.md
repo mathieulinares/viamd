@@ -36,6 +36,23 @@ which costs a fraction of a second at startup and is otherwise identical. Xcode
 is only needed if you are changing the offline Metal shader compilation pipeline
 itself.
 
+### Experimental OpenXR on Linux
+
+OpenXR support is optional and disabled by default. For the X11/GLX build,
+install the OpenXR loader and development package, then configure with
+`-DVIAMD_ENABLE_OPENXR=ON`. Start a compatible OpenXR runtime such as WiVRn,
+connect the headset, and launch VIAMD with `--vr`; file paths may follow as
+usual. If the runtime or headset is unavailable, VIAMD reports the error and
+continues in desktop mode.
+
+The headset shows the molecular scene in stereo, with the left eye mirrored
+in the desktop viewport. Temporal anti-aliasing, depth of field, and
+ray-traced lighting are disabled in VR; the desktop settings are unchanged.
+The mirror's plane gizmos are temporarily unavailable. Controller input and
+the spatial UI are not implemented yet. The initial scale is 1 nm to 0.2 m.
+Stereo submission has been tested with a simulated Monado headset, but this
+integration has not yet been verified on a Quest headset.
+
 ## Documentation
 Documentation about VIAMD is available on the github [wiki](https://github.com/scanberg/viamd/wiki). The first two chapters relate to the [visual](https://github.com/scanberg/viamd/wiki/1.-Visual) and [analysis](https://github.com/scanberg/viamd/wiki/2.-Analysis) features, respectively, where we highlight the interactive part of the software. The third chapter focuses on the VIAMD [language](https://github.com/scanberg/viamd/wiki/3.-Language) used for scripting, and the fourth chapter proposes a series of [tutorial](https://github.com/scanberg/viamd/wiki/4.-Tutorials) (under construction). 
 

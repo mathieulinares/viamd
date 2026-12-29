@@ -59,6 +59,7 @@ option(VIAMD_CREATE_MACOSX_BUNDLE "Build a macosx bundle instead of just an exec
 option(VIAMD_LINK_STDLIB_STATIC "Link against stdlib statically" ON)
 option(VIAMD_ENABLE_QM "Enable the Quantum Chemistry module" OFF)
 option(VIAMD_UNITTEST "Enable viamd unittests" ON)
+option(VIAMD_ENABLE_OPENXR "Enable OpenXR VR support (Linux X11/GLX)" OFF)
 
 # Renamed from VIAMD_ENABLE_VELOXCHEM when the module stopped being VeloxChem specific. The old
 # name still works so that an existing build directory, script or CI job does not silently produce
@@ -366,6 +367,19 @@ target_include_directories(viamd_core PRIVATE src)
 target_link_libraries(viamd_core PUBLIC mdlib enkiTS)
 
 add_executable(viamd ${MACOSX_ICON} ${SRC_FILES} ${APP_FILES} ${GFX_FILES} ${SHADER_FILES} ${COMP_FILES})
+
+if (VIAMD_ENABLE_OPENXR)
+    if (NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        message(FATAL_ERROR "VIAMD_ENABLE_OPENXR currently supports Linux with X11/GLX only")
+    endif()
+    if (NOT GLFW_BUILD_X11)
+        message(FATAL_ERROR "VIAMD_ENABLE_OPENXR requires GLFW X11 support")
+    endif()
+    find_package(OpenXR CONFIG REQUIRED)
+    target_sources(viamd PRIVATE src/vr/xr_context.cpp src/vr/xr_context.h src/vr/xr_math.h)
+    target_compile_definitions(viamd PRIVATE VIAMD_ENABLE_OPENXR=1)
+    target_link_libraries(viamd OpenXR::openxr_loader OpenGL::GL)
+endif()
 
 if (APPLE AND VIAMD_CREATE_MACOSX_BUNDLE)
     set_target_properties(viamd PROPERTIES

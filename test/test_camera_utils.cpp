@@ -2,6 +2,7 @@
 
 #include <gfx/camera_utils.h>
 #include <gfx/camera.h>
+#include <vr/xr_math.h>
 
 #include <core/md_vec_math.h>
 
@@ -35,6 +36,59 @@ static Camera test_camera(void) {
     c.far_plane   = 250.0f;
     c.fov_y       = 1.0471975512f;   /* 60 degrees */
     return c;
+}
+
+UTEST(viamd_camera, xr_projection_maps_asymmetric_frustum_edges) {
+    const vr::Fov fov = {-0.8f, 0.6f, 0.7f, -0.5f};
+    const float near_plane = 2.5f;
+    const md_float4x4_t projection = vr::eye_projection(fov, near_plane, 500.0f);
+    const md_float4_t left = projection * md_float4_set(tanf(fov.left) * near_plane, 0, -near_plane, 1);
+    const md_float4_t right = projection * md_float4_set(tanf(fov.right) * near_plane, 0, -near_plane, 1);
+    const md_float4_t bottom = projection * md_float4_set(0, tanf(fov.down) * near_plane, -near_plane, 1);
+    const md_float4_t top = projection * md_float4_set(0, tanf(fov.up) * near_plane, -near_plane, 1);
+    EXPECT_NEAR(-1.0f, left.x / left.w, 1.0e-5f);
+    EXPECT_NEAR(1.0f, right.x / right.w, 1.0e-5f);
+    EXPECT_NEAR(-1.0f, bottom.y / bottom.w, 1.0e-5f);
+    EXPECT_NEAR(1.0f, top.y / top.w, 1.0e-5f);
+}
+
+UTEST(viamd_camera, xr_eye_view_uses_room_motion_and_molecular_scale) {
+    const vr::Pose reference = {{1, 2, 3}, {0, 0, 0, 1}};
+    const vr::Pose left = {{0.97f, 2, 3}, {0, 0, 0, 1}};
+    const vr::Pose right = {{1.03f, 2, 3}, {0, 0, 0, 1}};
+    const float units_per_meter = 50.0f;
+    const md_float4x4_t left_view = vr::eye_view(left, reference, units_per_meter, md_float4x4_ident());
+    const md_float4x4_t right_view = vr::eye_view(right, reference, units_per_meter, md_float4x4_ident());
+    EXPECT_NEAR(1.5f, left_view.col[3].x, 1.0e-4f);
+    EXPECT_NEAR(-1.5f, right_view.col[3].x, 1.0e-4f);
+    EXPECT_NEAR(0.0f, left_view.col[3].y, 1.0e-4f);
+}
+
+UTEST(viamd_camera, xr_reference_rotation_keeps_room_motion_in_head_axes) {
+    const md_quat_t rotation = md_quat_axis_angle(md_float3_set(0, 1, 0), 0.9f);
+    const vr::Pose reference = {{1, 2, 3}, rotation};
+    vr::Pose eye = reference;
+    eye.position = eye.position + md_quat_mul_float3(rotation, md_float3_set(0.1f, 0, 0));
+    const md_float4x4_t view = vr::eye_view(eye, reference, 50.0f, md_float4x4_ident());
+    EXPECT_NEAR(-5.0f, view.col[3].x, 1.0e-4f);
+    EXPECT_NEAR(0.0f, view.col[3].y, 1.0e-4f);
+    EXPECT_NEAR(0.0f, view.col[3].z, 1.0e-4f);
+}
+
+UTEST(viamd_camera, xr_mirror_preserves_aspect_ratio_and_centers) {
+    const vr::Rect viewport = {10, 20, 1600, 900};
+    const vr::Rect portrait = vr::fit_mirror(viewport, 1000, 1000);
+    EXPECT_EQ(360, portrait.x);
+    EXPECT_EQ(20, portrait.y);
+    EXPECT_EQ(900U, portrait.width);
+    EXPECT_EQ(900U, portrait.height);
+    const vr::Rect landscape = vr::fit_mirror(viewport, 2000, 500);
+    EXPECT_EQ(10, landscape.x);
+    EXPECT_EQ(270, landscape.y);
+    EXPECT_EQ(1600U, landscape.width);
+    EXPECT_EQ(400U, landscape.height);
+    EXPECT_EQ(0U, vr::fit_mirror(viewport, 0, 1000).width);
+    EXPECT_EQ(1U, vr::fit_mirror({0, 0, 1, 1}, 1, 1000).width);
 }
 
 UTEST(viamd_camera, view_and_world_transforms_are_inverses) {
